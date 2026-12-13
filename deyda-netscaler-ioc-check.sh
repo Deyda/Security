@@ -18,7 +18,7 @@
 #
 # Deyda Consulting | NetScaler ADC Defensive Triage
 # Script:  deyda-netscaler-ioc-check.sh
-# Version: 9.92
+# Version: 9.99
 #
 # GEIGER detection enhancements are integrated into the read-only checks below.
 # Optional campaign start override: GEIGER_CAMPAIGN_START=YYYY-MM-DD.
@@ -45,6 +45,17 @@
 # its -WR activation/callhome traces, scoped helper-hash references, web-served
 # archive magic bytes, and cron commands that may erase evidence. No payload
 # content is executed; hashes from independent analysis are not Citrix checksums.
+# v9.99: add user-supplied 14.1-73.66 FLASHHILL reference; fix missing separators.
+# v9.98: add clean 13.1-64.43 FLASHHILL baseline comparison.
+# v9.97: fix missing newline in recent web-file change grouping.
+# v9.95: separate current firmware floors (CTX697305/CTX697390) from historical IOC baselines;
+# add an independent four-result dashboard and structured JSON assessments;
+# preserve corrected CTX697305 CVE aliases as machine-readable metadata.
+# v9.94: create the unique report immediately and print its path before scanning,
+# so incomplete runs leave a discoverable report file.
+# v9.93: PHP2Shell management-plane exposure/fixed-build review, self-test,
+# preflight, per-check-group timing, collision-resistant report names, and
+# separate evidence-strength/next-step annotations.
 # v9.92: permission/type baseline checks and structured comparison conditions;
 # now_ok requires known matching conditions. Partition labels are operator asserted.
 # v9.91: zlib/base64 embedded baseline with compressed/plain SHA-256 checks;
@@ -139,6 +150,8 @@
 #   No third positional parameter is used.
 #
 # Usage
+#   Local preflight and fixed-build self-test (does not run appliance checks):
+#     sh /path/to/deyda-netscaler-ioc-check.sh --selftest
 #   Automatic detection:
 #     sh /path/to/deyda-netscaler-ioc-check.sh
 #   Explicit version and Enhanced ISN state:
@@ -198,7 +211,34 @@
 PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
 export PATH
 umask 077
-SCRIPT_VERSION='9.92'
+SCRIPT_VERSION='9.99'
+php_build_status() {
+    v=$1
+    p=$(printf '%s\n' "$v" | sed -nE 's/.*(14[.]1|13[.]1)-([0-9]+)[.]([0-9]+).*/\1 \2 \3/p' | head -1)
+    [ -n "$p" ] || { printf unknown; return; }
+    set -- $p; fam=$1; series=$2; patch=$3
+    edition=$(printf '%s' "$v" | tr '[:upper:]' '[:lower:]')
+    case "$fam:$series" in
+        14.1:73) [ "$patch" -ge 49 ] && printf fixed || printf vulnerable ;;
+        13.1:64) case "$edition" in *fips*|*ndcpp*) printf unknown ;; *) [ "$patch" -ge 32 ] && printf fixed || printf vulnerable ;; esac ;;
+        13.1:37) case "$edition" in *fips*|*ndcpp*) [ "$patch" -ge 286 ] && printf fixed || printf vulnerable ;; *) printf unknown ;; esac ;;
+        *) printf unknown ;;
+    esac
+}
+if [ "$1" = '--selftest' ]; then
+    rc=0
+    printf 'Deyda NetScaler IOC Check %s self-test\n' "$SCRIPT_VERSION"
+    for c in awk grep sed head date mktemp; do
+        command -v "$c" >/dev/null 2>&1 && printf '[OK] %s\n' "$c" || { printf '[FAIL] %s unavailable\n' "$c"; rc=1; }
+    done
+    if command -v perl >/dev/null 2>&1 && perl -MJSON::PP -MDigest::SHA -MFile::Find -MCwd -MPOSIX -MTime::Local -e 'exit 0' >/dev/null 2>&1; then
+        printf '[OK] Perl modules\n'
+    else printf '[FAIL] Perl modules unavailable\n'; rc=1; fi
+    if [ "$(php_build_status '13.1-64.24.nc')" = vulnerable ] && [ "$(php_build_status '13.1-64.32.nc')" = fixed ] && [ "$(php_build_status '14.1-73.46.nc')" = vulnerable ] && [ "$(php_build_status '14.1-73.49.nc')" = fixed ] && [ "$(php_build_status '13.1-37.286 FIPS')" = fixed ]; then
+        printf '[OK] fixed-build thresholds\n'
+    else printf '[FAIL] fixed-build threshold test\n'; rc=1; fi
+    exit "$rc"
+fi
 # GEIGER: identify this script by its resolved path, not by an assumed file name.
 GEIGER_SELF_PATH=$(realpath "$0" 2>/dev/null)
 [ -n "$GEIGER_SELF_PATH" ] || GEIGER_SELF_PATH=$(cd "$(dirname "$0")" 2>/dev/null && printf '%s/%s' "$(pwd -P)" "$(basename "$0")")
@@ -207,7 +247,7 @@ GEIGER_CAMPAIGN_START=${GEIGER_CAMPAIGN_START:-2026-09-05}
 GEIGER_LOG_DIR=/var/log
 HOST=$(hostname 2>/dev/null || echo unknown-host)
 NOW=$(date '+%Y-%m-%d_%H%M%S' 2>/dev/null || echo unknown-time)
-OUT="/var/tmp/deyda-netscaler-ioc-check_${HOST}_${NOW}.txt"
+OUT="/var/tmp/deyda-netscaler-ioc-check_${HOST}_${NOW}_$$.txt"
 CONFIG=/nsconfig/ns.conf
 RUNNING_ON_ADC=YES
 
@@ -328,6 +368,11 @@ esac
 
 # Preserve terminal streams, save a plain-text report, then display it with colored statuses.
 exec 3>&1 4>&2
+if ! { printf 'Deyda NetScaler IOC Check %s\nScan started; report may be incomplete if the process exits early.\n' "$SCRIPT_VERSION" > "$OUT"; } 2>/dev/null; then
+    printf '[ACTION] Cannot create report file: %s\n' "$OUT" >&3
+    exit 1
+fi
+printf 'Report file: %s\n' "$OUT" >&3
 SCAN_STARTED=$(date +%s)
 
 progress() {
@@ -997,8 +1042,7 @@ sub read_log {
 
 # ---------------------------------------------------------------- pass callbacks
 
-sub scan_attempt_line {
-    my ($file, $line, $t) = @_;
+sub scan_attempt_line {    my ($file, $line, $t) = @_;
     return if $file->{family} eq "notice.log" && $line =~ /_command="/;    # shell audit, pass 2
     my $text    = $line;
     my $payload = extract_payload($text);
@@ -1535,9 +1579,39 @@ fi
 
 exec > "$OUT" 2>&1
 
-section() { progress "$1"; printf '\n===== %s =====\nCheck-ID: %s\n' "$1" "${2:-DEYDA-UNASSIGNED}"; }
-subsection() { printf '\n--- %s ---\nCheck-ID: %s\n' "$1" "${2:-DEYDA-UNASSIGNED}"; }
+GROUP_NAME=''
+GROUP_START=$(date +%s)
+TIMING_FILE="$OUT.timings.$$"
+record_group_elapsed() {
+    [ -n "$GROUP_NAME" ] || return 0
+    _group_now=$(date +%s)
+    _group_seconds=$((_group_now - GROUP_START))
+    [ "$_group_seconds" -ge 0 ] || _group_seconds=0
+    printf '%s|%s\n' "$GROUP_NAME" "$_group_seconds" >> "$TIMING_FILE"
+    GROUP_NAME=''
+}
+section() { record_group_elapsed; progress "$1"; printf '\n===== %s =====\nCheck-ID: %s\n' "$1" "${2:-DEYDA-UNASSIGNED}"; GROUP_NAME=$1; GROUP_START=$(date +%s); }
+subsection() { record_group_elapsed; printf '\n--- %s ---\nCheck-ID: %s\n' "$1" "${2:-DEYDA-UNASSIGNED}"; GROUP_NAME=$1; GROUP_START=$(date +%s); }
 status() { printf '\n[%s] %s\n' "$1" "$2"; }
+preflight_checks() {
+    section 'Vorabprüfung der Voraussetzungen' 'DEYDA-0072'
+    _missing=''
+    for _cmd in awk grep sed head tail sort date mktemp; do
+        command -v "$_cmd" >/dev/null 2>&1 || _missing="$_missing $_cmd"
+    done
+    [ -z "$_missing" ] && status OK 'Required shell utilities available.' || status CHECK "Missing shell utilities:$_missing"
+    if command -v perl >/dev/null 2>&1 && perl -MJSON::PP -MDigest::SHA -MFile::Find -MCwd -MPOSIX -MTime::Local -e 'exit 0' >/dev/null 2>&1; then
+        status OK 'Perl and report/hash modules available.'
+    else status CHECK 'Perl or a required module unavailable; Perl-based checks may be incomplete.'; fi
+    command -v gzip >/dev/null 2>&1 && status OK 'gzip available.' || status CHECK 'gzip unavailable; compressed rotated logs may be skipped.'
+    { command -v sha256 >/dev/null 2>&1 || command -v sha256sum >/dev/null 2>&1; } && status OK 'SHA-256 utility available.' || status CHECK 'SHA-256 utility missing; integrity checks may be incomplete.'
+    _preflight_tmp=$(mktemp /var/tmp/deyda-ioc-preflight.XXXXXX 2>/dev/null)
+    if [ -n "$_preflight_tmp" ] && [ -f "$_preflight_tmp" ]; then
+        rm -f "$_preflight_tmp"
+        status OK 'Temporary report file can be created and removed in /var/tmp.'
+    else status ACTION 'Cannot create a temporary report file in /var/tmp; report output may fail.'; fi
+    [ -r "$CONFIG" ] && status OK "Configuration readable: $CONFIG." || status CHECK "Configuration unreadable: $CONFIG."
+}
 sha256_from_stream() {
     # Accept native FreeBSD SHA256(path)=digest and GNU digest-first output.
     # Check the token length explicitly; older BSD sed implementations need not
@@ -1701,6 +1775,7 @@ if [ "$RUNNING_ON_ADC" = YES ] && [ -n "$CONFIG_VERSION" ] && [ -n "$RUNTIME_FAM
 elif [ "$RUNNING_ON_ADC" = YES ] && [ -n "$CONFIG_VERSION" ] && [ -n "$CURRENT_INPUT" ] && [ "$CONFIG_VERSION" != "$CURRENT_INPUT" ] && [ "$VERSION_SOURCE" != 'operator-supplied version' ] && [ "$CURRENT_INPUT" = *-* ]; then
     status CHECK "Saved ns.conf header reports $CONFIG_VERSION while the running build source reports $CURRENT_INPUT. The saved header may be stale after upgrade."
 fi
+preflight_checks
 section 'How to read this report' 'DEYDA-0001'
 cat <<'READ_GUIDE'
 [OK] means the selected pattern was not found in the source and time range the check scanned. It is not a clean bill of health.
@@ -1732,6 +1807,29 @@ else
 fi
 
 section '2. Firmware and CVE applicability' 'DEYDA-0003'
+subsection 'PHP2Shell: CVE-2026-109618 / CVE-2026-109619 (CTX697263)' 'DEYDA-0071'
+printf '%s\n' 'Critical unauthenticated PHP RCE vulnerabilities, CVSS v4 9.2; CISA KEV addition: 2026-10-26.'
+printf '%s\n' 'Citrix fixes: standard 14.1-73.49+ and 13.1-64.32+; 14.1 FIPS 73.49+; 13.1 FIPS/NDcPP 37.286+.'
+printf '%s\n' 'These remediation thresholds are separate from embedded operator hash references for standard 14.1-73.46 and 13.1-64.24.'
+PHP_STATE=$(php_build_status "$CURRENT_INPUT")
+case "$PHP_STATE" in
+    fixed) status OK "Build $CURRENT_INPUT meets the PHP2Shell fixed-build threshold; this does not establish prior exposure or compromise." ;;
+    vulnerable) status ACTION "Build $CURRENT_INPUT is below the PHP2Shell fixed-build threshold. Upgrade to the applicable fixed build and review vulnerable-period exposure." ;;
+    *) status CHECK 'Build or edition is unknown; verify the exact live version against CTX697263.' ;;
+esac
+if [ -r "$CONFIG" ]; then
+    PHP_MGMT_COUNT=$(grep -icE '^[[:space:]]*add[[:space:]]+ns[[:space:]]+ip[[:space:]].*-mgmtAccess[[:space:]]+ENABLED' "$CONFIG" 2>/dev/null)
+    PHP_MGMT_COUNT=${PHP_MGMT_COUNT:-0}
+    if [ "$PHP_MGMT_COUNT" -gt 0 ] 2>/dev/null; then
+        status CHECK "Saved config contains $PHP_MGMT_COUNT SNIP definition(s) with management access enabled. Verify GUI/API reachability and ACL scope; this does not prove Internet exposure."
+    else
+        status CHECK 'No management-enabled SNIP matched in saved config. NSIP/Cluster IP reachability and external ACL exposure remain unverified.'
+    fi
+else
+    status CHECK 'Saved config unreadable; management-enabled IPs and ACL scope are unknown.'
+fi
+printf '%s\n' 'Restrict GUI/API management access to trusted admin networks on every management-enabled IP. Preserve Console/monitoring access and validate ACLs before changes.'
+printf '%s\n' 'Citrix CTX697263: https://support.citrix.com/external/article/CTX697263 ; CISA KEV addition 2026-10-26.'
 printf '%s\n' 'Compares the detected build with bulletin thresholds and inventories saved-config preconditions. Matching configuration on a fixed build is historical context; it does not establish whether earlier compromise occurred.'
 cat <<'NOTE'
 Citrix fixed-build thresholds stated in the bulletin:
@@ -1792,6 +1890,45 @@ fi
 printf '\nCVE configuration matches below show feature/precondition clues from the configuration file.\n'
 printf 'The preceding threshold applies to CTX697096 (88771-88778). CVE-2026-88779 has a separate SAML assessment and newer thresholds below.\n'
 printf 'For each CVE, a matching precondition on its fixed build is configuration context; it may matter when assessing exposure before the update.\n'
+
+subsection 'Firmware compliance — CTX697305 and CTX697390' 'DEYDA-0080'
+printf '%s\n' 'Current firmware minimums are CVE remediation floors, not historical IOC/hash baselines or a claim that the latest release is installed.'
+printf '%s\n' 'CTX697305 covers 28 CVEs: standard 14.1-73.57, standard 13.1-64.39, 14.1 FIPS 73.58, and 13.1 FIPS/NDcPP 37.293.'
+printf '%s\n' 'CTX697390 covers ADC/Gateway CVE-2026-141111 through CVE-2026-141121: 14.1 standard/FIPS 73.64, 13.1 standard 64.43, and 13.1 FIPS/NDcPP 37.296.'
+printf '%s\n' 'CVE-2026-141110 is for SVM and is outside this ADC/Gateway firmware result. NetScaler Console CVEs are a separate product check.'
+if [ -n "${FW_FAMILY-}" ] && [ -n "${FW_BUILD-}" ]; then
+    FW_EDITION=STANDARD
+    if printf '%s\n' "$CURRENT_INPUT" | grep -Eiq 'FIPS|NDcPP'; then FW_EDITION=FIPS; fi
+    case "$FW_FAMILY:$FW_EDITION" in
+        14.1:STANDARD) CTX697305_REQUIRED=73.57; CTX697390_REQUIRED=73.64 ;;
+        14.1:FIPS) CTX697305_REQUIRED=73.58; CTX697390_REQUIRED=73.64 ;;
+        13.1:STANDARD) CTX697305_REQUIRED=64.39; CTX697390_REQUIRED=64.43 ;;
+        13.1:FIPS) CTX697305_REQUIRED=37.293; CTX697390_REQUIRED=37.296 ;;
+        *) CTX697305_REQUIRED=; CTX697390_REQUIRED= ;;
+    esac
+    if [ -n "$CTX697305_REQUIRED" ] && [ -n "$CTX697390_REQUIRED" ]; then
+        printf 'Detected product train/edition: %s %s; build: %s\n' "$FW_FAMILY" "$FW_EDITION" "$FW_BUILD"
+        printf 'CTX697305 floor: %s-%s; CTX697390 floor: %s-%s.\n' "$FW_FAMILY" "$CTX697305_REQUIRED" "$FW_FAMILY" "$CTX697390_REQUIRED"
+        CTX305_MAJOR=${CTX697305_REQUIRED%.*}; CTX305_MINOR=${CTX697305_REQUIRED#*.}
+        CTX390_MAJOR=${CTX697390_REQUIRED%.*}; CTX390_MINOR=${CTX697390_REQUIRED#*.}
+        CTX305_OK=NO; CTX390_OK=NO
+        if [ "$FW_MAJOR" -gt "$CTX305_MAJOR" ] || { [ "$FW_MAJOR" -eq "$CTX305_MAJOR" ] && [ "$FW_MINOR" -ge "$CTX305_MINOR" ]; }; then CTX305_OK=YES; fi
+        if [ "$FW_MAJOR" -gt "$CTX390_MAJOR" ] || { [ "$FW_MAJOR" -eq "$CTX390_MAJOR" ] && [ "$FW_MINOR" -ge "$CTX390_MINOR" ]; }; then CTX390_OK=YES; fi
+        if [ "$CTX305_OK" = YES ] && [ "$CTX390_OK" = YES ]; then
+            status OK 'The supplied/detected build meets both published CVE remediation floors. This says nothing about historical compromise, security configuration, support lifecycle, or whether a newer recommended release exists.'
+        else
+            status ACTION 'The supplied/detected build is below at least one current Citrix CVE remediation floor. Confirm the exact edition/build and plan the applicable supported update; assess prior exposure separately.'
+        fi
+    else
+        status CHECK "Could not map family/edition $FW_FAMILY $FW_EDITION to both bulletin thresholds; verify exact product and build."
+    fi
+else
+    status CHECK 'Firmware compliance for CTX697305/CTX697390 is UNKNOWN because an exact build/edition was not identified. Do not treat historical baselines as a current minimum.'
+fi
+printf '%s\n' 'CVE identity aliases for CTX697305 are included in the JSON metadata; corrected IDs are canonical. This preserves report identity and does not change historical IOC meaning.'
+
+subsection 'Security configuration result — separate from firmware' 'DEYDA-0081'
+status CHECK 'Review the configuration precondition checks and management-access evidence in this report against the running configuration and upstream ACLs. Saved configuration alone does not establish live exposure; absent or denied data remains UNKNOWN.'
 
 if [ -r "$CONFIG" ]; then
     printf '\nSaved configuration reviewed: %s\n' "$CONFIG"
@@ -2997,8 +3134,7 @@ if command -v sockstat >/dev/null 2>&1; then
     if [ -n "$SLAP_SOCKETS" ]; then
         SLAP_PORTS=$(printf '%s\n' "$SLAP_SOCKETS" | awk '$5 == "tcp4" && $6 ~ /:(9909|9910)$/ {print}')
         if [ -n "$SLAP_PORTS" ]; then
-            status CHECK 'TCP listener on sample-reported port 9909 or 9910 found. Ports may be legitimate; correlate owner/PID, bind address, executable and .slap/.ux files:'
-            printf '%s\n' "$SLAP_PORTS"
+            status CHECK 'TCP listener on sample-reported port 9909 or 9910 found. Ports may be legitimate; correlate owner/PID, bind address, executable and .slap/.ux files:'            printf '%s\n' "$SLAP_PORTS"
         else
             status OK 'No IPv4 TCP listener on selected sample-reported ports 9909/9910 found in the current snapshot.'
         fi
@@ -3530,6 +3666,123 @@ if reference_hash_build_supported; then
     else
         status CHECK "/var/configd_devno is absent on this appliance, but was present on the internal $(reference_hash_build) reference; verify whether it is expected here and compare with a trusted peer."
     fi
+fi
+subsection 'FLASHHILL / SMOKEHILL / WINDHILL boot persistence indicators' 'DEYDA-0085'
+printf '%s\n' 'GTIG/Mandiant reports a firmware-upgrade-resistant NetScaler bootkit and related artifacts. The initial NetScaler vulnerability is not identified; do not attribute this finding to a specific CVE or to December CVEs.'
+printf '%s\n' 'Read-only triage only. Artifact presence is a lead, not proof of compromise. A negative local scan is not an integrity guarantee; a compromised appliance may tamper with local tools and output.'
+if [ "$RUNNING_ON_ADC" = YES ]; then
+    FLASHHILL_CONFIGS="$CONFIG /nsconfig/ns.conf /nsconfig/ns.conf.0 /nsconfig/ns.conf.*"
+    FLASHHILL_MARKERS='Sec-Fetch-VpnAuth Sec-Fetch-Vpnmfa auth_daas_vpnpro auth_daas_mfavpn mod_auth_main.so authnx_module'
+    FLASHHILL_CONFIG_HITS=0
+    for _cfg in $FLASHHILL_CONFIGS; do
+        [ -r "$_cfg" ] || continue
+        for _marker in $FLASHHILL_MARKERS; do
+            _count=$(grep -F -c -- "$_marker" "$_cfg" 2>/dev/null)
+            case "$_count" in ''|*[!0-9]*) _count=0 ;; esac
+            if [ "$_count" -gt 0 ]; then
+                FLASHHILL_CONFIG_HITS=$((FLASHHILL_CONFIG_HITS + _count))
+                status CHECK "FLASHHILL-related configuration/module marker '$_marker' occurs in $_cfg ($_count match(es)); preserve and validate against approved config. Matched line contents are withheld to avoid printing possible secrets."
+            fi
+        done
+    done
+    if [ "$FLASHHILL_CONFIG_HITS" -eq 0 ]; then
+        status OK 'No listed FLASHHILL/WINDHILL header, policy-name, or module-name markers found in readable config files. This is not a clean-integrity conclusion.'
+    fi
+
+    # Build-specific references. 13.1-64.43 was confirmed by the operator as clean.
+    # 14.1-73.66 is operator-supplied but not yet confirmed as a clean reference.
+    FLASHHILL_PATHS='/flash/boot/loader /usr/bin/tar /flash/nsconfig/.sigchk.disabled /netscaler/nsstart.sh /netscaler/nsstartpe.sh /etc/httpd.conf /var/python/bin/sh /var/python/bin/pyrs /var/netscaler/logon/LogonPoint/Logon.htm /var/netscaler/gui/vpn/mtmedia.html'
+    flashhill_expected_hash() {
+        case "$FLASHHILL_BASELINE_BUILD:$1" in
+            13.1-64.43:/flash/boot/loader) printf '%s' 'e240ff43c6ade62ecea956afb63c7c1e123699cb8d7edb2fe60d15befef65426' ;;
+            13.1-64.43:/usr/bin/tar) printf '%s' '8c14f7276445ff3caede4a401a71904137c8ddc90d9335541711e57b7ce712a3' ;;
+            13.1-64.43:/netscaler/nsstart.sh) printf '%s' 'eca3caf21e87b0e28ce2046a1168b2cb8e2c9de32c8fb3327a982454a56a77a8' ;;
+            13.1-64.43:/netscaler/nsstartpe.sh) printf '%s' '005c0d983192ed18947bf714304b65092ab87375c5fb21d75f9c79e83f519e51' ;;
+            13.1-64.43:/etc/httpd.conf) printf '%s' '284d5fb397e362781ad0a23d432521c873aeda2dabf9b98a72e3f1e45d5edd1a' ;;
+            14.1-73.66:/flash/boot/loader) printf '%s' 'e240ff43c6ade62ecea956afb63c7c1e123699cb8d7edb2fe60d15befef65426' ;;
+            14.1-73.66:/usr/bin/tar) printf '%s' 'e4fe4f9e5c617f7cc06a5c05906996b3c86bb1ea9d0b9f80e38c65b3399a8d88' ;;
+            14.1-73.66:/netscaler/nsstart.sh) printf '%s' '7ec26cfea8742fd0440eb0f8d5cf3b876ca753c31e91f337efea9153a2a054bc' ;;
+            14.1-73.66:/netscaler/nsstartpe.sh) printf '%s' '9f955bb6da2a6b2a17c490b4363db903fb0b797e716e9d506d783e792a6b0462' ;;
+            14.1-73.66:/etc/httpd.conf) printf '%s' '3f5c9e7dae71498e524dbf41168fe81fc7864551c36b8f26e5a695ba1af17918' ;;
+            *) return 1 ;;
+        esac
+    }
+    flashhill_expected_absent() {
+        case "$1" in
+            /flash/nsconfig/.sigchk.disabled|/var/python/bin/sh|/var/python/bin/pyrs|/var/netscaler/logon/LogonPoint/Logon.htm|/var/netscaler/gui/vpn/mtmedia.html) return 0 ;;
+            *) return 1 ;;
+        esac
+    }
+    FLASHHILL_BASELINE_BUILD=''
+    case "${CURRENT_INPUT-}" in
+        13.1-64.43) FLASHHILL_BASELINE_BUILD='13.1-64.43' ;;
+        14.1-73.66) FLASHHILL_BASELINE_BUILD='14.1-73.66' ;;
+    esac
+    if printf '%s\n' "${CURRENT_INPUT-}" | grep -Eiq 'FIPS|NDcPP'; then FLASHHILL_BASELINE_BUILD=''; fi
+    FLASHHILL_PRESENT=0
+    FLASHHILL_HASH_COVERAGE=0
+    for _f in $FLASHHILL_PATHS; do
+        if [ -e "$_f" ] || [ -L "$_f" ]; then
+            FLASHHILL_PRESENT=$((FLASHHILL_PRESENT + 1))
+            _hash=$(sha256_of "$_f")
+            if [ -n "$_hash" ]; then
+                printf 'FLASHHILL-related path present: %s; SHA-256=%s\n' "$_f" "$_hash"
+                FLASHHILL_HASH_COVERAGE=$((FLASHHILL_HASH_COVERAGE + 1))
+            else
+                printf 'FLASHHILL-related path present: %s; SHA-256 unavailable\n' "$_f"
+            fi
+            if [ -n "$FLASHHILL_BASELINE_BUILD" ]; then
+                _expected_hash=$(flashhill_expected_hash "$_f" 2>/dev/null)
+                if [ -n "$_expected_hash" ]; then
+                    if [ -n "$_hash" ] && [ "$_hash" = "$_expected_hash" ]; then
+                        if [ "$FLASHHILL_BASELINE_BUILD" = '13.1-64.43' ]; then
+                            status OK "SHA-256 matches the operator-confirmed clean $FLASHHILL_BASELINE_BUILD reference: $_f."
+                        else
+                            status CHECK "SHA-256 matches the user-supplied $FLASHHILL_BASELINE_BUILD candidate: $_f. Reference cleanliness is not confirmed."
+                        fi
+                    else
+                        status CHECK "SHA-256 mismatch/unavailable against the $FLASHHILL_BASELINE_BUILD reference: $_f; preserve and compare from trusted media. A mismatch is not proof of compromise."
+                    fi
+                elif flashhill_expected_absent "$_f"; then
+                    if [ "$FLASHHILL_BASELINE_BUILD" = '13.1-64.43' ]; then
+                        status ACTION "FLASHHILL-associated path exists but was absent from the operator-confirmed clean $FLASHHILL_BASELINE_BUILD reference: $_f. Preserve and investigate; this is not proof by itself."
+                    else
+                        status CHECK "FLASHHILL-associated path exists but was absent from the unverified $FLASHHILL_BASELINE_BUILD candidate: $_f. Validate against a trusted peer."
+                    fi
+                fi
+            fi
+            case "$_f" in
+                /flash/nsconfig/.sigchk.disabled|/var/python/bin/sh|/var/python/bin/pyrs|/var/netscaler/logon/LogonPoint/Logon.htm|/var/netscaler/gui/vpn/mtmedia.html)
+                    status CHECK "FLASHHILL-associated path exists: $_f. Presence alone is not proof; preserve and validate." ;;
+            esac
+        else
+            if [ -n "$FLASHHILL_BASELINE_BUILD" ]; then
+                _expected_hash=$(flashhill_expected_hash "$_f" 2>/dev/null)
+                if [ -n "$_expected_hash" ]; then
+                    status CHECK "Path is absent but present in the $FLASHHILL_BASELINE_BUILD reference: $_f. Validate filesystem visibility and platform differences."
+                elif flashhill_expected_absent "$_f"; then
+                    if [ "$FLASHHILL_BASELINE_BUILD" = '13.1-64.43' ]; then
+                        status OK "Path remains absent as in the operator-confirmed clean $FLASHHILL_BASELINE_BUILD reference: $_f."
+                    else
+                        status CHECK "Path remains absent as in the unverified $FLASHHILL_BASELINE_BUILD candidate: $_f; reference cleanliness is not confirmed."
+                    fi
+                fi
+            fi
+        fi
+    done
+    [ "$FLASHHILL_PRESENT" -gt 0 ] || status CHECK 'No listed FLASHHILL-related paths were readable/present; local absence is not a clean-integrity conclusion.'
+    if [ "$FLASHHILL_BASELINE_BUILD" = '13.1-64.43' ]; then
+        status OK 'Operator-confirmed clean FLASHHILL reference applied for exact standard build 13.1-64.43 only; customizable files still require approved-change review.'
+    elif [ "$FLASHHILL_BASELINE_BUILD" = '14.1-73.66' ]; then
+        status CHECK 'User-supplied FLASHHILL hash candidate applied for exact build 14.1-73.66; reference cleanliness is not confirmed, so matching hashes are not a clean-integrity verdict.'
+    elif [ -n "${DEYDA_FLASHHILL_BASELINE-}" ] && [ -r "$DEYDA_FLASHHILL_BASELINE" ]; then
+        status CHECK 'An external FLASHHILL baseline file is readable, but its format is not interpreted by this script; no automatic comparison was made for this build.'
+    else
+        status CHECK "NO BASELINE: no FLASHHILL hash baseline is embedded for detected build ${CURRENT_INPUT:-unknown}; listed SHA-256 values are evidence only."
+    fi
+    printf '%s\n' 'Original GTIG YARA rules are not embedded or executed by this script. Run a reviewed, versioned copy offline against preserved evidence; local scanner results can be tampered with.'
+else
+    status CHECK 'NOT APPLICABLE to exported-config mode: boot files and runtime artifacts cannot be inspected from ns.conf alone.'
 fi
 section '4. Web configuration and served-file integrity' 'DEYDA-0024'
 printf '%s\n' 'Inspects httpd.conf indicators, web-facing files, known webshell/payload markers, custom language files, and recent file changes.'
@@ -4997,8 +5250,7 @@ Yq/E2gS5s5/BgOdOPfhJ43KZmVMRW8sWLzouBZ0wi2idGUIpNARpkyFaIKI8IlrQEVLhtZTCieD54Fr4
 MQ1OfYhIKlmYgb7SCDTkp5wPuwfHiYnoBjYk3//sm/XuY8RwVSAFMTGwctmIdkzUCpBe0SJS3DBIfMJjZ4k2aYLCw3XCGNpV
 J2j6zfXbq/HX29Yfr/EFxSgXwXFWMVJ5Q8wsCzpw3TlZxkoblpMJrYQdRw1YqIamRPogfH3i2bfrf7+///0TT19+TZiyWCei
 1fQj04aykhZbFQ5I0UTNgHZRo7bDC7imo3lUgDKeeu5et+vdeGRIgxqYltJK1eE+CVxzyWXhFAzBmlavpTxcIbkFsiJSbxl/
-L6QLzvQFfPST+pgacOURuxARoy92NpewNso+Ib5SEwfN9DMLrSxqKvLK+ajwLZ0bhROHE8JCz5LStCVkbaqq4NA5VM05KUtW
-28XWcwvRbkot61YAEWTYIi5G6fqwQ125lDNPPtDYx88cFJwyrUyBs6weOQVK6KoNl0i625rYNDAxTxFm7XnlzD6UuJUY7T71
+L6QLzvQFfPST+pgacOURuxARoy92NpewNso+Ib5SEwfN9DMLrSxqKvLK+ajwLZ0bhROHE8JCz5LStCVkbaqq4NA5VM05KUtW28XWcwvRbkot61YAEWTYIi5G6fqwQ125lDNPPtDYx88cFJwyrUyBs6weOQVK6KoNl0i625rYNDAxTxFm7XnlzD6UuJUY7T71
 XAHh8YhABO0FPpQAJi3xCe8Ngw8zOqEJS0oFCpou8A1qSiH6VwuOBSXhgpvOPPd/9tW7x8KJDdccoVg/0Sx1SlE9K0KkZbCh
 w0JMUWoNxbJVtAZNVlbArnEKANczmjt6sIjvx8u/bn2httQpGGshCWcIBFuaKw3tXcI6mFEI+dWQHZp2oiDa0RtZjzTO1MTr
 uR+cMB6LchbuwruUhG5eKonzh63V66LAhS1ZkMhH7uLyKvs45Ng4kQqaKSGf+sZ3T+f6KOoM1OSEnkWlfKX/wRruigo3rGJa
@@ -5997,8 +6249,7 @@ nN6MV3Slwp5DTorA1rqJioRX12hTJ0uuy5kJEgso06FmktJVbCaxqzIMuyR/YlTaMPcP6z/s1irFiRhs
 ebMuyjvMqhfHh908L526XXUzF4rm504N/Gv7/C8ifuc+K091NoFlrVT/oIJheiV1gs1xDtEZne81qE0o04wDf27KfIpp1mRP
 DfcX7cnbDM2mBjK6r6zHnEeUbi3biP00Kc5ZMpFTPnK2mqrB7+j1Jiq865x+h2ex7s/f3u5QzkHyqNZRqQG88xgVqjKQsB1k
 NmGH6nNZbckQJMsmOUzIt6R9zG757Of6Ti+1Gw54oxFHz1bqlKTIg17mgJ5dPLvE3EXBZ14woFmbjDlHK6QKavypkf66mXpk
-ak4jhp10NQyECyQh3TMkm2s+bmESjFfG6oAQnRIkyCdloktYzZ4e7i+6qbO0+T251ZI14RAQOqO9JjV2O0ZfdtU+QyzUVxA+
-8EmGRpMtBpM/qYvg3/H+x+3UrionWSvhkW6LJM5Gd+oZnEYz1GraqCUPKzc/ABcUqse51zSupZNmZF4Pe+72dstpEAWBq1Ek
+ak4jhp10NQyECyQh3TMkm2s+bmESjFfG6oAQnRIkyCdloktYzZ4e7i+6qbO0+T251ZI14RAQOqO9JjV2O0ZfdtU+QyzUVxA+8EmGRpMtBpM/qYvg3/H+x+3UrionWSvhkW6LJM5Gd+oZnEYz1GraqCUPKzc/ABcUqse51zSupZNmZF4Pe+72dstpEAWBq1Ek
 pKtpREVZ09E59Rfa7CWGCIYtrN4tH/Og76S1CtXPK35c1O92gRup1GQeKCS+tixV05Viljq34TlDS8CMoOnOktdEBgCtkf+W
 G805uPMHhv1uG3jSJUEp0IEmybF62D4an5xzIWp4ymT5ZMrOLGsuJ2pw16mjvdt4szTK+3H/dvf1cXxaX95eLKSRvMoEU+bc
 x4ryJWHhFLOiWlCqDLzM4XFYE6BTbs6UbrPMYh+PaT4u+l93sfesa6Ui6+HBKrBRzuCD1MxqoNQQt1R8YanR1TY0PDrlOV3n
@@ -6997,8 +7248,7 @@ oPpEg4NtO1Cg0JLRZ+yzCoA2IRvqsDvyuGEE00fRr4VNVUHhND26Wn910MdA8Wq0wl2McLdikriSHjIB
 MLnVNsKsUZREv7kX39r/6mhfEcETfEqmVy3C2HaqXVmne6VnkXPbHW1VQpkG886+aA4XVN+K/UmoQTwux18d+ykAv15HGUcM
 /NwLxr1CJ4RIH5RdOLcSjVs8M3pmppWZkznaAae+toBfCb863HPZ+eMnFOMn7HJCs7JlwQoJkFY8RrlGz1YLlayL08hJu6Ne
 hcsTRZZS86+PpAd6CnoiJ4G7qvGoC4yeGFIhIi/F2KV9mC3dkg67Uf2q4Yqb2kjfabDPv5LDniHkE+TXHj8MQ/xKQlPdK6YJ
-imQOUoqneXNQWZEUV5NFgGSIwLQo4LONEIGvvzbQh+unt1adoMYMKDCXbreLQ7s5YQ4wV+OUUnFTm280MUWHOA6GyhF/IbH/
-5fqvDkJ6fH6YkdENSThpj1WsQncz+tuEIbEH0dOko8W0w5+UGadmNEOw1emzimH88jifhBfb3z2WR1794fbD/3NzNa/vW/94
+imQOUoqneXNQWZEUV5NFgGSIwLQo4LONEIGvvzbQh+unt1adoMYMKDCXbreLQ7s5YQ4wV+OUUnFTm280MUWHOA6GyhF/IbH/5fqvDkJ6fH6YkdENSThpj1WsQncz+tuEIbEH0dOko8W0w5+UGadmNEOw1emzimH88jifhBfb3z2WR1794fbD/3NzNa/vW/94
 8W1GPLcLFh+aizbh9tC5btGTRpIC4opKjJXywDyH3veuy2BXmARBXHnX2AoxF3HZQnsyl0JIcGgXhxCn8Ezj+jtiyooZimCD
 MpZCNp2yO0TEB5S8ihDhqQn88fbFEkUIb1FOTe1FTbOQI2pBQ2zuXmvCBjSBHTDlKOmo1B/eI/y50Ow4P/DrxyagKSwnuhDc
 UuCiBsmgYdyTUnN2bJUlvqjloOEGTdZrjsAhrvDYufd+zSnVswmNd2msqDwx/j/i3rU7s+NKzvxFlPJ++diWPe2ZNfbMcnfb
@@ -7997,8 +8247,7 @@ hgoWw9DOtWBZ20GAnQ5MziMEEnEvRipSP2OzbTAsrc8wtCY2d6dPPOx2tIe2eabVq8nayiJsS/WQY469
 G8mqnhCVWmb6jR/mDoPBYjGj1TnBL/fXqxCFeXQv5fzkTdKZYMbt233z/ZlQalNeFx6KoRs6ULWNuXFXosWsx60VlAN85XzG
 ONpyhRkyN1vD9rSe7IQ4E8oPDVHts3NdtVQMvYptzVpa4wWKTcUQdigAl6Y55ny1J4bi9TYjIbRp42/Otry/LpjTuzhpjIWV
 E9IJq+EQK6JsuGmFgARaxT2CcU1JufcYWBMOLVnhN6E085SpzMMTP/3I97rJNDO4JigljEMb2t47jpwjtg3ihrMeMzmuC3Fq
-d6S68faKXnCEkeOnqDp3l/c/m9E7KU1gJjWxuzT0oTPOBGNlDPq86ggHzE3kppQcgkr+VnH3h/D1Ux34b9rN6377z4ehJ3HZ
-EfpY9JlxDjSsMrdb3jNxmlS8hWsEI5couI3MQnic2yvencofTzzq5s26b666n+JoYXmjH2Ia2h/RCiuIW8cxjACsxTRN1GGJ
+d6S68faKXnCEkeOnqDp3l/c/m9E7KU1gJjWxuzT0oTPOBGNlDPq86ggHzE3kppQcgkr+VnH3h/D1Ux34b9rN6377z4ehJ3HZEfpY9JlxDjSsMrdb3jNxmlS8hWsEI5couI3MQnic2yvencofTzzq5s26b666n+JoYXmjH2Ia2h/RCiuIW8cxjACsxTRN1GGJ
 qyQxvI1aM/d+Kueonz5Rrt/czo+v8aT51D7NeByGb5YOcWRqw46CR9vjD7cQvKcOYrIROAVSMcQHfiCTxoHCE0jxZ/ebP0tb
 DZSOcaT3I0+spZzqYhtoeFXUFGNxE/Vog9lHiFuFG4+8lTPepM9+9tcJxXFVVMskltW36BnwBIdwFYg29E1dxHNKG0SR5kaV
 iDNYgDy6YC8PSlv37b1Kw7nBY+esVjq9EAg7WnpEmRXQyhawNoh0F5HeNEwr3aAsXPBrhAOzkNxFYf2CwAdz+1GUenjBmLTL
@@ -8997,8 +9246,7 @@ kxwgZTZZjRUmM2SftYoGccleBnQaQMQuDOPczWlEKPzup7ODrssmYLiA7ZKAWVqaBz5kk1IXQM7S+nWL
 qOrx5sgOzZtzix806YyxrUOal1qhdfrvknRWY7MNVgTBp3qGfWiBSIktWspTdLHMcPPi//vDWSm6ChXpeifBglfUpF26m5L4
 qDxHtQkWqBxwp7BxIfvUVPGn6fgrNJZ+TVi/zbRPXerSsEigvCRdbF06jc4/SlMwNwpg9J0n5za0QjwX9Ama0NyctKq9vyqM
 FxLqqWNWYoGwlz3bDNAD21smO/EoVihjzK5rHTkqVOrpOJrX+2YndhnhJmOuCeiUN0/tAGQXOR15A3mtocgdpR/JKbudfOed
-RRlydbvnzh5OG0ELHboHRejrKqTw/pdvWb1rfh3U+yE7n84WzJKoB889g+1rB2CKgBT1tJPwIvlO1uCTjNzVSh9ayDwqqROa
-2S+cK/rw+UrCJ5BUqrHwM8ej5dO3bsUomDKqjAAoMl3bmeW6hx/AEr2D6IpU/bz+rXHNp3/ItaejDY1DzCD1haXGQt61bqFV
+RRlydbvnzh5OG0ELHboHRejrKqTw/pdvWb1rfh3U+yE7n84WzJKoB889g+1rB2CKgBT1tJPwIvlO1uCTjNzVSh9ayDwqqROa2S+cK/rw+UrCJ5BUqrHwM8ej5dO3bsUomDKqjAAoMl3bmeW6hx/AEr2D6IpU/bz+rXHNp3/ItaejDY1DzCD1haXGQt61bqFV
 0Ruwn7fNTmUTAOSkj7NG7D7LvyeowdeHqwJ4SqknOm/FpSLpyWcoe3fNCC14zeF3gBCbQmhQop7kUUeBHC6zZsvmv9Vd9f6f
 MufpSKOkWMF+Xi34TVlQA2Q2BZ+9g3PmWmMaeQALUpVah46BeCOgHsB+u6q+HAnytPpKh1s20kxhQ031J5rN659U45pmsEG0
 AcpjE1/VABEcWV3dsgnlBV326e/suP/l/ePdNxb28A/RjPNySL8R3wFVZg10g8xWUEIGHkmF2EQN+bQ2IDXwHNkMk8ps2ctZ
@@ -9997,8 +10245,7 @@ pw6S1fSiGz9DJqGykEH94JvTXh/pb9GdarrajjZrJsm/maVqgD5LNweUcDJJNdQLsHeWlEkjt+tgN7Gg
 WE1LrTOHNlGrbOKui7nl15TyJaTEtisj2u2/7ygzP3r3w8f7n/SE5EJi1GgVvGzgptMO8iyfrZkzl2NJ0QIG94RJVqpiIdUQ
 CY/UxWSvjOfufq5//qB/Vr5zTSWu9+GgMM4XEwwvp/GpGZARhk51/JYrNE+GfAyL3KbJkG3kcmF7ym+x/LJ+7fPH8e7D45rP
 Tyfrl9bcpUy+F7W/9gCFBghqyAuADjPjy5DVdjghZQ1jwMHd0jVXaTeJ6MPHdf8cD8CMLeRWYVGzWkE/U1dXbN0M5dta0nvo
-YDiwskainsaqLlYQnLTTxpXxfPz1SMrPr2vxF2YKYGLBQAcg7UlGBfKbBrFN0g3rw8tWmQKyqZVFILKppaXozPPKYB6fftUt
-1qN2ldrYWbg5B5vkZdwbyLw6a6V71oag+pSXQFldFhNmANFSn8WwfFpz8yahPJ5iIavONaSlZ/wuC0ZujOT7pekb4HOH2zWl
+YDiwskainsaqLlYQnLTTxpXxfPz1SMrPr2vxF2YKYGLBQAcg7UlGBfKbBrFN0g3rw8tWmQKyqZVFILKppaXozPPKYB6fftUt1qN2ldrYWbg5B5vkZdwbyLw6a6V71oag+pSXQFldFhNmANFSn8WwfFpz8yahPJ5iIavONaSlZ/wuC0ZujOT7pekb4HOH2zWl
 ZKWhO6pAno6HWxPVSl66F8Xy+SLomcXUUmV9lShAHlrHdl5VVr7F51lkScKOl0h3HEmDappgPFTiID1hX7ZqX9z3PGP47Qpo
 uARqEPmc2ljkX5CTPE17pjzXotvPWqBZXRzcxpbaZFFpfPOiIF5c65wQ1CST7jwDaNKNuWsNpVO/NbkdINvDH0p52tLUTQOJ
 GTynMnOX9tiFKPK4vTlNj/I32lWCZnqyZhgWW0Mn11Mz063nrBY8EtmQD2eA+lUfd2e/aFnmy0D0b5c0z86vGkUzmg0rVJis
@@ -10997,8 +11244,7 @@ TDsqiXWVo+5uBuWFlfzrWnzhm9YfYy9UF1n3LgRI/K/DfloJKwQLoIezNZJWtxoeWo1fDWZnm2rsUn1N
 80DDSsYVVDLkAHXVO5WK19TD6qVU3DJ1uFtc8M3gJDPqXXX9PKN/emM0dUbUHIBuR6NJNmkNkwbMKG4dYktunJi/s3wWigRL
 qSFBV8A1pODXtfgyx28/OwAU5laq6SkdY0kCtLtq2iB53IL+jWZnJ9+s8rpbloAOSpXLvJphX/H9l8lh0WrOjVmp7Tmig123
 MdnLQLu6uwHRGU16ti0GNSQtqJ00v3pLQPvX88qH2/Xwm7XvddM8m/dL+6a3bMGRGOg1oIKg5FvYjcA+VPPJjiF1F6fK1VpV
-i6xh7wWuosavas+1+2dbR3ePKmDpoQ+vQoDgit1OtyW+L+/ZMVL8CoYtv31zjiQgSX5D2AX/r1c3+vIqRdI+Rx0gHlpyz9HW
-1WdX9bHX4BBsbc5HVtl6O7fVMBk/d1ZNrW3tlW1z79tP3a/6KQwtNYzUtFPjNQuuYVgDc+Y0Wt7yWmNDj0mVQo04ZSQlGTOP
+i6xh7wWuosavas+1+2dbR3ePKmDpoQ+vQoDgit1OtyW+L+/ZMVL8CoYtv31zjiQgSX5D2AX/r1c3+vIqRdI+Rx0gHlpyz9HW1WdX9bHX4BBsbc5HVtl6O7fVMBk/d1ZNrW3tlW1z79tP3a/6KQwtNYzUtFPjNQuuYVgDc+Y0Wt7yWmNDj0mVQo04ZSQlGTOP
 6d0Ip9r90xKsOk3cvpYQdiZwewcRWmQnV0FMuvebsa4SrNOGc2ARDdjJw8D9zXzFEP/V6Mvb06VKr2iGBi8ewjFJylRL9UwN
 D4jS2s7QZ2ItlINltMXio2YZCQm/3oJeZh6od6rLaI7Q7smKR/ptBM+37qlYFV3gzqY6arUypRGg9apixNDXOAm5qKh7wmlO
 k0wP1bnS89p9lTbh2YGMvEiIa02LV8YEJ4MLqWqRjWOBFlX3OvM/t+jmOM4c67eH9fj507vbzT+Y92tZZ6iWmMi9fXTFk9Jh
@@ -11997,8 +12243,7 @@ Ds1mtylKaqTr6tFqcjACOwI2CogsKfHYcE4EX6cT7QZuJeGcTqbQeJgsgECilG7d96XkXcvUpWRbVrP0
 cMplk+K8YQQwGtNLUrvXWBsYw98ZRmyPpC6vbXXT6GoZHgTDGDFsv/ZrOOn/dfO4GYTXD9RrsmBnH0p3EKoud1C2ZhtGLTsU
 SkDgAD8AWVbRGX+XGjCF8nXF+ubZHSCOj5JkpzOL9y25AH8Hzkkcx5jFKs0zGiHlRLggT08lBFPVkux2wZoLRPfru9v+JIJY
 25RNvmi216QTlqh0evi7SPg3dKfJTl6RLENhFfIMbtZL8nInd4HIbtr79lSKnTr1l7+ECwsG2qT7mTTOHzw8wy2ww4AqUwx8
-WGVH4+ToWOCoi9LaLxDZ+9/aU30y5PyeJFehsUKNJcS4dbgOP4M+eOrC1kjwZk/YmXeW+n7Z3XpBtPG6uvQosrs9ZPH9pFdO
-muywY749WyoTiT/l6fmvaGRDBlDVRTaotOPVS7zBPXM62H/WQOcFgvu4nmwuGdX42aKUg1yunuJOFGTI7MqSSBnwnpfpJF8q
+WGVH4+ToWOCoi9LaLxDZ+9/aU30y5PyeJFehsUKNJcS4dbgOP4M+eOrC1kjwZk/YmXeW+n7Z3XpBtPG6uvQosrs9ZPH9pFdOmuywY749WyoTiT/l6fmvaGRDBlDVRTaotOPVS7zBPXM62H/WQOcFgvu4nmwuGdX42aKUg1yunuJOFGTI7MqSSBnwnpfpJF8q
 HzObSaQtqbvCNdNe/dqOhX9qJwFNraIG2mV7G1LH15h2SJozKkGyaInP1L2MCuRurDm0reLZodVjvzKAY31/6Sjmc0DaSY2Q
 eBl58NTDgHJsJFUlqUeQnIpNLKs4nJslm+bE9iNA6LXf5ubD38Nf9Jv18eNfPvJPrL/+87d3h30jOXHp6lybyaR4TGfLftfH
 tFTXIV1xGzvgnzKalQVft5F1XqT38fp40pPxwLEmvE5C2CtUNZaZCuENtcj91/uQ2d5kbYmnxwTOyBJrqZ43SMYa85x4Pr+/
@@ -12997,8 +13242,7 @@ I9d912+3Hjf67DdoAudEJc55Hi1yovO2dqNJA+8Bs89WOe67yubZkhtrL+denxrxD6zol1oPm5ktk9TS
 P66TN94um4BGy5U21sCHOU5GMiycF5sgIGhI5HhvZj3H02L6as2t+esf61/mfdA326pp1oHvh92SZ0vUvQIOULcqRx221U7b
 Y/useSeQTZaHDUiGvR58CvGogN9FvVHdTl6JZnCeeFOB5OFTc+rl5lF0SDS9Kz2JmFA6TZgEtIhub1WvGPDbM0gRjDrHqJXE
 6WsFjGYknuWVNFlX39kstSWgBOeyTi6HVHqmbM5f7p8a7H1L+KWK7njOrMByqNPVwUxOOq2es4Ha3KGGsDnIeew9AX45GZRJ
-PQJ6y6FDV4nrlV3iPAtcDPqqNPcYZ9D/3+XsBNEjzYsk25l44QA9KYZPoTUtfeOTKH6VuL6peJw5g09uBTTzjKWzRayU0vOm
-IxZwnNIvA7HTsD0Mb3XkaKcnzot2eWhMmqeYBLgcB2vWFQYCn3od2ARWrnzHdsej3zuJW8OAaaVim3ceQqdUY8bB9zxjWoPg
+PQJ6y6FDV4nrlV3iPAtcDPqqNPcYZ9D/3+XsBNEjzYsk25l44QA9KYZPoTUtfeOTKH6VuL6peJw5g09uBTTzjKWzRayU0vOmIxZwnNIvA7HTsD0Mb3XkaKcnzot2eWhMmqeYBLgcB2vWFQYCn3od2ARWrnzHdsej3zuJW8OAaaVim3ceQqdUY8bB9zxjWoPg
 Kak3P1k3J45NNsxz9Eak8dDSnh+L6avl9sdv89effv59/0Za9fffvtw5cSanOBwLUGZlgxgo49hBM57G0iU5t6ITXll3XUf6
 wWrPhawrbY4wvnTk72IeJNtuuvRsdp3OuXoroiZenekQ2TEaCyN3WmVmjZieRuMYnsMFMC4d+dvgh+wCch1+DuCNfiOCFFMm
 kIFjdd0NalB3mtmPOWeCHD1JFz6tSHbSp0b9g6v7z7OzGuwSzHvnDm4CyIDsodrLNwP2FOVYrNEgFiaQQ6D2WF1OQ+h5ilwu
@@ -13997,8 +14241,7 @@ sEgOTGbLKNTj+SV8EZsdGdU0DFmop57KWflwqDkYHD4HSRe09zu62WnEAgEQNqsIpwlpP0kQLzS8jHYO
 8GSKJZcL2vtmojIep50ubDfKG0ACu7U74jeVC087QMUVXl4yaAaYhSBKnSqNc1EpSKWfautd/vtSRX0Wz7k7m0TxFWLP0J0F
 YFGXthE+HDT8IAtznBdLKDtFnKnSpqB7chGzvrkN4odvxQCUdkkcPHsb/n1qUtZJLpKr1cE3EJBK2iCxmT0M83RsxV3PRcx6
 Nd5Z1mkjFV9tptKI7FjI11pSyhIi7MyutzFHoI2TIiO3KQODbPAA2j/QpF+A1ihJPAUhbPPIJoMZ5pEraAbbpa6b2+559Lty
-G8JeH5xfPDnvnCVUhq+67aOJynM5WuVxj94yHI9+dl5gvqfa4WXe02ziL3z595/hbP/xa/zyH3jRu3JbNrhdE9eTOo9IsHJ+
-UyHyXWCn7Q1iCcZIHZVZZlbgXc4aqEiI1Em8oL3vn+wBuYxpOrcqcjZiY0EcBAAGtmxlc+f2CT49RunL2O3Vp4CGOsJKrkku
+G8JeH5xfPDnvnCVUhq+67aOJynM5WuVxj94yHI9+dl5gvqfa4WXe02ziL3z595/hbP/xa/zyH3jRu3JbNrhdE9eTOo9IsHJ+UyHyXWCn7Q1iCcZIHZVZZlbgXc4aqEiI1Em8oL3vn+wBuYxpOrcqcjZiY0EcBAAGtmxlc+f2CT49RunL2O3Vp4CGOsJKrkku
 aO/bVQwe4MvuWGIrDcTSeMGMXekLUdOFHbY1ciJBwzdOK0M1c5ioDF4MfKqtd/nvS49kLSrgZKBdm1KCLac52GtZS67MDbce
 faBObdRV4CHCSXoc1KYHyPRFzPpzbqOM5ayHxJ51NDCxUY+3VUojsnCgrcZ7nLl4K7WtszDlYIHzzM2qX8SsV7V2WKoGj0LA
 YF7OQaHDasVZ27032XPLOSpL+I4PDmmpCLC9DV1yHljxiKfF/g09he192P3awHYVQXuDD4vjM7xwbrvj0e/TUAAXAxbifIUF
@@ -14997,8 +15240,7 @@ K37+zgFk4B3x9GflOeFJkhEj6+CQJ2w6xMnWBRygIitg6ah03gE4gQqGsTpXr2Xq/SkVktn1KxPodBzw
 NdZ6GuguiG5XmZ7cSi9KrQa7lqnvpj3nUap73nDOHSW4nCVWTxRA6VLH7Q5jIv/tfajzklobbVECep9d+oea+T2HfTv5Gthm
 izr1ztNw7EbQk6rAbZQU7Ot2pZtXEW2HcpBilbcyCzCn7/rBPvo9v3wr8OgUuz0UEThsqaIqmroGGGv21fDcTRKsqpkqF0Pc
 N+jRQcIZtpH+Xm/RF8pOyFCFRfI8DJ41JjvFSmmgFEMrsHXboHcGG+YCVV9aZlq7l9lqAV1/KsTsC6jO5mJVPiI03x+BrHOG
-7uH194Wz1wOP/lhf8OEMNGwHY9fb8YSobVtX7kljHTgb0CHbLUvrgypJ+DOZw35nWxn76mU2/f+O9oAcB9zT9gowOu9rJMpl
-SyusAFC3DILDUXFYx2BB1NjbQXS6wDdvF9L9Kkbe13wCZ5VWrWqrPqwraKwtTmBEysYb6h4g9hYc9V7xR1lPGlYH9ttRhMGr
+7uH194Wz1wOP/lhf8OEMNGwHY9fb8YSobVtX7kljHTgb0CHbLUvrgypJ+DOZw35nWxn76mU2/f+O9oAcB9zT9gowOu9rJMplSyusAFC3DILDUXFYx2BB1NjbQXS6wDdvF9L9Kkbe13wCZ5VWrWqrPqwraKwtTmBEysYb6h4g9hYc9V7xR1lPGlYH9ttRhMGr
 GPn+lD+E8t2yJbqiT46/4QXgTQ8OK9eQy4YeZan1HDvS1KVc1uMzb/f1oQa+755vE/IaIuecfc5sU4GdvHHCMXAG/g3QRM1z
 sbW3Ho58Tmyd5Xlljy2AI/mVtnxzadYPx0RmXmke9755wBrD5ZgkQMDC62qWBPL4f29B9kVw1MIbDhAUeaUtn2em0Vl9y3lM
 9dwkrerR3ZtOvg3PJ6kw4NhWGzwuSU8OBLQyMCIHl7V4qh3hkaVU4Tl05mVkGrNXDuQcU2q9cmb6/qM/VoVYWYIniN0LMVhZ
@@ -15997,8 +16239,7 @@ zvnLr/HaE78nuWpMRA3SzcwCu6oNeXM1dp/4kbZPHtNBUk7tyL1YW6RfsBaqbCAjP/YA8t/3Cj7MrMvA
 xsHSJ4S1+YbXtIHCCpJKR/DNXTiYM1V29f09XsG7aRXUhDMpR6Em1GApVYuOcHSOeZ++LFdkHZJTSuexWxEpaU28ghLUyfhU
 8/+s478w0zNMBY8OWMh2KqCiPJQnDV3WrTuBTfHuZSMCIPKzrcSzIs+e0dz0upb+MaGCjyZq4AZHa4OSYncTGJyRTZsDQWQB
 ocCvREtfCIGADgXhGzEQf/5YjYPHWvp1NkX2zFZBASqr33TWhM1rERMsu3Dkim7fHeiv1cFpowfwMAeiF6vERn+o546bmuus
-BvCAjcGJi3VuXRlQtY8cF86mdzz6ff2LMcwTa20sY38N5/E6D2gTYHjqvR0WYOI3VOQCj5sd0YRzlw84S+nlaTa9OiT55edf
-f5s/wgP/M+6kp8iWm9WGOkdjDe2WdPNv1qvjd3o8ZY7EtQE3LcEZYr6xD9mE0h46jeXBZn+YNY/MvhQ4qC2qxpQ1KJZ7jHrU
+BvCAjcGJi3VuXRlQtY8cF86mdzz6ff2LMcwTa20sY38N5/E6D2gTYHjqvR0WYOI3VOQCj5sd0YRzlw84S+nlaTa9OiT55edff5s/wgP/M+6kp8iWm9WGOkdjDe2WdPNv1qvjd3o8ZY7EtQE3LcEZYr6xD9mE0h46jeXBZn+YNY/MvhQ4qC2qxpQ1KJZ7jHrU
 eYB9dulDBke8+0YwbeLYfMC3lSXhjxWteqzZ72bKM+Q45aa3MHew97IiLawWE/xgAyq0RTlZAAf8PZwfr2ckkTzBItZDJ018
 2+TvceoXbsIy8WXIEjUdwFtBnjj1sJ5lHGqDFt714Xd9dMSigzgrB7EUOBg8/JO37/f47ovuKth0i5V2UwptHzuxAOlKLhzb
 g8zkSXn/3KgeqMiTgEGi03jmVFPXa1n3qosfq+AqPQue3wKpA8kP7olHh58mit4rMozRJ6t13UOUarngszLEHrtus3ZwZa9A
@@ -16997,8 +17238,7 @@ U0fKR1NMeueyDDC2z7UbKdRMq4x1GStfTUvYdIsn+ks1b4S2rhMplQIYCbvx1p6Xis7AP9MsbY8unISd
 rPCt00ABFZQTwHIAkQNLjEzhzwbKeuZNAaMhMfkuCuY0ARUXoNU5KT7VmBdUCUHf5gEzvQ0/wstuRcnCQVA2ZxoA4p0oqc42
 Go3oSMU9jQCBNSSrTzXm2R0S2J0tvHbQrALyfZCXKEEK+ECRpDW36LZeRl/41oJQaLPTzietuYfmp032DMoGvDUpYLDAOjlx
 ObVuBM4Xzk93PPpd+QnObzl1iv2pkkN0PWcAzczUm7rmtYuM5r6VJQp9ck5ATykQ3SjA+Wk2PfnY/teX33/5x2/ny6/vlLMn
-ZFSkp6GZt2HwP6KowhM94+QaL5WTLTib+fAyHjZWltwJj1asXMjMNzOUzJYPEGJmG25HBloIcQWUyaniswBeAQhzKoCCtXu1
-KYGvUeq8B6J5u46Zr8v8p76GnAZKUfZW6mrs3DOy8liGMIhAuBeAPD52ZRu+d9JZTrNaa+quH2riW076dJMBqK7ekFQT3E9z
+ZFSkp6GZt2HwP6KowhM94+QaL5WTLTib+fAyHjZWltwJj1asXMjMNzOUzJYPEGJmG25HBloIcQWUyaniswBeAQhzKoCCtXu1KYGvUeq8B6J5u46Zr8v8p76GnAZKUfZW6mrs3DOy8liGMIhAuBeAPD52ZRu+d9JZTrNaa+quH2riW076dJMBqK7ekFQT3E9z
 5zxQ/LhDPfI8kJM4zJeixgt8GPu0SHRYk2KByT+01/YvWPNCdLHmdgzU3YAcDqLHQIyPKEhWePuRKbDekmdLLAABhgJE1OxV
 wQbTaOlzrXmmpjFzbsANHcHB2Apy+mkbyFabUdgHrz7jy9Ur5cIZUdLxLhubr1d74JXGb7/eTgXOWPhoAX/wNk4WwXbO0/pZ
 ly1uv+vJ78pR0Qd2Q8wUWpzjLJYPaaCvcJwNAHLarEuRskChzgCDxxcWrManT2Q3+SyT8P3vlAFyymM++zYwToCfevaU5uGV
@@ -17997,8 +18237,7 @@ mLYzVlrb6ExnrLnu9PFuwa5+SGQgqMmRz2e5QHwf77xt9ktpEAfrhrFNeScqOXfc9hkScTBhy0aEY7Bi
 PZ8zoDFUEm/5I29g/dUnhfGm0XWUvk8doGxYUGvv2fsK5MPVwXBkQZ024x9nNiSHhW9ZXYJRkyb2wMOSz4XxGnvs1l+j42P2
 CQZDs5JkfYJSpz5iQG2C2WAYmkDbBbBotgTtKptbjm0+dNsnWIxyLCYmgHqLMwe7ira+Cksr0oWx545Hv6/bZ6Pl3a0OiqUr
 k12N8eKxOD5EmAUGgwDBJzcZzQHhWDnTENhZe/K0mP6Xuv6B+El1nTGwwMHIYuaMNT+lnLVqYtMTusCvObkZhzfNLqfwE6AK
-7KHdLhDfh9iTGv0LtfEIuEVClGl2ICgSnpRVhnTXTMvuDhEbTHtFwRpp5SEtHudt+78R3/teTYIcY9wP3beWq8FrkT7ZdJFF
-cIVX0Lcze7SSTHLsvsvxaG13S1a+NLa/nY8vJ9zIDD0y1NnM67DBIG90JtYYQH+byTk9bd673phxi4Z3UzJYA40JMX+fFMab
+7KHdLhDfh9iTGv0LtfEIuEVClGl2ICgSnpRVhnTXTMvuDhEbTHtFwRpp5SEtHudt+78R3/teTYIcY9wP3beWq8FrkT7ZdJFFcIVX0Lcze7SSTHLsvsvxaG13S1a+NLa/nY8vJ9zIDD0y1NnM67DBIG90JtYYQH+byTk9bd673phxi4Z3UzJYA40JMX+fFMab
 qrcNaTGXYuXgRVpniYt1AA50pvbabTn0TSTeJICwWKkxUqulcCzys0bjNfZk3hCWacJ+K8XBsNl9s/dU1qTHPvV138h3fNXS
 z/TNghYkwQMEHY8MYasGCEdLY/KNhtsEs8+RygRPmdOuiz33PPqd2AMi3Gqe+AcTBSMw8bS8aNT7xPJGKu6JF2ztZtk5aloQ
 2rzbjoSwS35aTPyFOzbeZDnyrwwbgiwG+gKSNFKrtx5c5ZwDRbSBtnQg2AlgqjY6rzDE2B7LLxDfh9gzDpZ4D0gYYCeEGwt2
@@ -18997,8 +19236,7 @@ zU+tzzJBA5fW1UD00g1tFPZLCZ0TJqbKQ9mhXsIWNSvDQHspR3MeKNPyOHvfbjDSTDG32zBCWbUDtBYQ
 HkX8b2VGEV81phyLR5a03GHrXf77EnaiTmucL1wdYLFiEaWxY1cGPsIXFrA4IpKX0mFY2oIUF+0c4/CT0y9i1rfJjMOZ8qxz
 nC5zq+uOFFVgDH7d2P0lo8Ffy02N8TausHRkMgCnJSf5Rcz6Wk+InV5yhAL9exhi6zFuJeAKIKTsI+0G1JdPIG2WzbuRfFLv
 VFqs54EFR+cfNrCThkppSFIqvQD/9HOG1xMZeOe6ue2eR79TTwhECXt+So9+JCPD7V4O9scJSmnkalHw9KWsIzKiRgPqswPK
-S3B+nmYTX7A4C/OOugkWC2DNWC4ByggbsD+isPBdtkQBHk8Af/vYDC29sgpoFNGGfFfhg/0qRr6bxXjwxfrqLicD95aTsXl6
-F1WWE3iXkESFu104s6s7NbyybdCW3mw8NFb8LSPfZlrahywqyrRcYBUloDLHyx2lxB0vPRAK9zrcf5mtPgAkxRX+Oite9qEG
+S3B+nmYTX7A4C/OOugkWC2DNWC4ByggbsD+isPBdtkQBHk8Af/vYDC29sgpoFNGGfFfhg/0qRr6bxXjwxfrqLicD95aTsXl6F1WWE3iXkESFu104s6s7NbyybdCW3mw8NFb8LSPfZlrahywqyrRcYBUloDLHyx2lxB0vPRAK9zrcf5mtPgAkxRX+Oite9qEG
 vu2eL7dRxsvCeorjvxq5IVj3ig1FDuadxeSb87HhlkhRtemikCQwaEls+i3PtOVVG1Oeqw84Uc7ghRwBKuA6eHIXwxviHTsb
 UPZtEkk+bBZyjjiq3aSCxjzTlj9mpm2p4ItnlZG3ypwzWG5hjoTK9r8iAEm+GwVyT14+wOKyAgpnqoH4I89hfs48IpnHWH4s
 Q8robAGrMWqmvKtcNzPd8+h3ZaYN2KbIToMjbJB/qgCj71VzcluC/4swnUZj64z3jG2xIw64NkdC8hDjaTbxBXz5vz75/34/
@@ -19997,8 +20235,7 @@ yt5Y8/25Tn2vI7+EIAGcWzf13jE6wmLqg52kQ+pJpS8DPUJuPLNTBqGent32nLwIQWxyv45lP426aztZ
 1zeIUt1uLitVrWyjRxCuGxwwGiX+kBvrdSz7rie9gMl2Egq4HOIOyF65zeB1wlJWyy5sPk0ngNYaQm3K1msfoXnD4nisVR0R
 bCCcj9kiOhWFkpdWTduwS98O3vHo952LsrKrsTW7Aug3BUDWPm0qUJNFOviGazh7tdTgYost2nPIGMXmTudpNn1bDMAvfSTf
 DTA/kdC9JuuZh9ooObU01josXUMCQIJrKUnudlKVeZJENcBJXqiVqxr9ZsbbLLGMFvhFx047o5eyY4M65AxytIy9mEhvyIAI
-MAn+HNZnT/ypvGpc1ehXcx4QedSxZSxQBEGMAfMBeovuB2mcRUgVrEJaR+7ApgaUBoxvANyMbGXYpxp8vzt/HYNKwa8CfObD
-Q4FRN7apjnpkNKdEicjUjnc1UAltOgFPWYNRF7duupJtP/XnpTiTmmAI/RxPnxQsSwBKRGWHKSV6NTdsVWuB0IVvgQvWclIa
+MAn+HNZnT/ypvGpc1ehXcx4QedSxZSxQBEGMAfMBeovuB2mcRUgVrEJaR+7ApgaUBoxvANyMbGXYpxp8vzt/HYNKwa8CfObDQ4FRN7apjnpkNKdEicjUjnc1UAltOgFPWYNRF7duupJtP/XnpTiTmmAI/RxPnxQsSwBKRGWHKSV6NTdsVWuB0IVvgQvWclIa
 CGPjSrZ9d/7JpucdYw/KRp/i2G6DiQO7UHb1SSmMZZSwnikjlS8sYMpnVgDy/Niu4MFKBzwDfN/xOAm8JbOELWPPIDpcWBvz
 nke/K/PNpWB6k82QOUaNlVwBsZARqDde++4wjlPNqdhRyARW2mtXOUPVH3v++SGbvjtfwBv+8eX/zb++/PbrRzLgRHLjJFe8
 OM9P4M49c4a7TBkxz9YdCBnOQdFzDHCFSTV5zgCXBEpYr27829xvUKWPg74RNxD6saaCIFnYnabSBsLLmMiKAqYXAYtZJXJY
@@ -20997,8 +21234,7 @@ eV4z7NGxp1CyY/hcFLgbqsi/eRaWVHDU0gScOT45O/7UKFgHhL6a8RcW0qq+UGL5Nhbwm94dAup4avtM
 f20bDUC1uWCcsHrIdCPvjLQ418+PcHROPeXwzLFvwFQiw1kzeEWxInLrE0d607v38dPn9Xef/+UyOYanGYdVRVS04KNk7gzG
 DyCUKt20+UZuCfbFcCx85as4FI9ELLv1011KVz9++uDx+fOHv9zZ9+mxRq3ZZ9NGPeo6vU0Qx2WFFQRpbN4xZnEZoJiSOg+a
 DrgrB9jf+CE///Sp8da7II7LturFqdNuqSRqrSI/10fHzjGKZMCP7oN3weloGmVabKmXWYc8kemOFw6EzxF1yA4OkEL3Xi7n
-DSzgN3345cufD8WeRFiHjVNIy55APuTyiTBCZLPsPPF0mjqmOjQFMuDanD6EVeQkzgk6fWPTDpxb0uigWthgoHsTfL1wyJOy
-4qNte8xMiiM11AAJxEbI1DIGjneWGuD1w5yWV7LsQIglcbBEkl2LehpTLKqtN7CA34T1ic9IDTs+/fQvX/7tPZbmj08mDb7t
+DSzgN3345cufD8WeRFiHjVNIy55APuTyiTBCZLPsPPF0mjqmOjQFMuDanD6EVeQkzgk6fWPTDpxb0uigWthgoHsTfL1wyJOy4qNte8xMiiM11AAJxEbI1DIGjneWGuD1w5yWV7LsQIglcbBEkl2LehpTLKqtN7CA34T1ic9IDTs+/fQvX/7tPZbmj08mDb7t
 ulhEX0TZ8AcfSzEXaVZfQIs5QsuA/QK8HRSF7awZqpT+A/q8QxsfU//B/vNeedN7Dugj4hmSZEeO7xz+3X1RdHv2OrCyl+kx
 oC/G6TBILq3foY1/NaFUzkRorcI4GPL/M/cu6nXdRpP2FTk/zoer8YOjzQklakgqsefq/7eWjiQ3bcXk3tR8E8eSaAdYALqr
 gO6qCLdRAgEdm2h3W3BZlTOxzvz3NmRPNrbJIw67CKHh1ad574EasxKdZWTqE5zXpCHGpVoqxvf4wJW0NVBjs9SVvFPdQyU6
@@ -21997,8 +22233,7 @@ qDdtM+rINRfDLloAJ/hMsxkQV+QQQGLj/G2aVR5voLu0BzUwwwBCZo0lAbuG/SigA3s5EJIUTupydGMD
 vUdx9VOLSUB+diPSN7JY7Xw0VZzR442oSl0cGcbecECOGUO2HoECJ0E20q9LuMFyn6k0GzmXlWp0t4kku9nlnNkPYbQS11Kw
 eoByNmPxlSgnMVA2QI+y7Ht3Qn8SB/78qZn8MHNiwsEXoCzHGKs2uhCVHQuNYimlIAqkV7G9kqFYsNev4b9lQ761Md+1WD5a
 /wXtzVoTknukcZlEunxsFGQVBBFKaV45oNSL06044DQUHIat2VKuy8t3Tp6v56tfHl7uTw3VhwEmUAoSRDl3A2tLuVVKvkhB
-La6AfqF2twV6GZJz4Cq7rgDAzSv1fLNFP+sEJFeQ5FkyL9mkc1Qe+wP8OJl4tkGRZdStDvxtO+FwU1Wxte6b91jfWxvlajS/
-/tX33aPv//zzwwBtAjkk5btY8VLNu6w8euO4qKU4zPcAH+34PXQjcDatoeatlq0EHe0fINonesqx5TrgUQGppgxd5u1NkM63
+La6AfqF2twV6GZJz4Cq7rgDAzSv1fLNFP+sEJFeQ5FkyL9mkc1Qe+wP8OJl4tkGRZdStDvxtO+FwU1Wxte6b91jfWxvlajS//tX33aPv//zzwwBtAjkk5btY8VLNu6w8euO4qKU4zPcAH+34PXQjcDatoeatlq0EHe0fINonesqx5TrgUQGppgxd5u1NkM63
 zUOWOviuvXmmMSuvmXrIUUtcgprevvckwNPBPT7TnFASV5cM+mej4eOkgfS26IV5nDHwk5Ys9e28V7OFvwhGhe+MWqk9lhtF
 9exNebn1iQk0C3sRYQ0tDUQ9U51hDkSmgF84h8AuHJjtJefMiU2kclDzWWYq66SgPr7yEU3IaWUXQRC9DyRprUjO2cOqFilt
 gE+GBGOCM1SFYgYVaCCKLmzHW8fw0WWylJb6SqnznidsJm2gWeSERnMMmqoGIPVRgRVz8QgAYMjdDjTAJqrynRf/5uXvVP3Z
@@ -22997,8 +23232,7 @@ d4A7dt1jP+vauofhgP2b7Se93ux1LqYRNP6BIUs3XrYsrDWqsGXIRVnaq2yQGdW35jGvC+MtiFnrZP+J
 Y2hcWftzD7ghbLex7p0k5xMwLeuU89IonvdgfbV5SfIcVSf+ltvVJphTJKuoA7FA9pGt4KqzLqVXC7Oxh1sk44Phur80lmdB
 6PQrg+yzZos6xKXe8r2UCfsgBW3YrYNY1eZqgM6wxqL3YAYNxfdrkMPjjqp7TmKxj06NTVB166AEaQftSjVuro3d/IEUOicT
 ADkgSme/axpOgsek3Usf/0nj1B0BdVuryzEzy3By7UXygbrEXJtJlrHKVXqSfdcZvrNXOp8NyFrUO1XipYE87o+6U5Y8bBtk
-V11fJ5zIlwEUHSDS7kHC9tbIraygyk53Prks8QTN3oyz47Wb4mkb1P2TzANSM2DFUW9MaaWkVEYN0SmSGHOntPUTNmB0lpEk
-u07R0FSfLEyuC+XP3U5fNbYCa35Ujc2c6cuWfFmQ1svkeww+TExgjgazr77Ii6KlFGduGgpdOVwRwJ+bmr6qRIwOX+mjs5Di
+V11fJ5zIlwEUHSDS7kHC9tbIraygyk53Prks8QTN3oyz47Wb4mkb1P2TzANSM2DFUW9MaaWkVEYN0SmSGHOntPUTNmB0lpEku07R0FSfLEyuC+XP3U5fNbYCa35Ujc2c6cuWfFmQ1svkeww+TExgjgazr77Ii6KlFGduGgpdOVwRwJ+bmr6qRIwOX+mjs5Di
 Ho6KFnMpc+YI6ohL4vWJQKyxGer0XbZOuWWdYbh1yXb4pnfpqz9iL0ESIID/zcKAbN2MSZI/yeYEfeRc1pZjQDQgHSCk7zlk
 SzlzSJecN3z/ni3CtayEo+fOJ7EyTlArZqUKUwcmdCb4yt8mYLbBxZIGe7zk/9y+poZ9ZwJDst9NHYZDctJkRFGpIy1L/uQ0
 0ML77jkASCkIQ1Ita+RUXBpV7mSXPLIaju4Hgi65CeUL/vjQ1S3QoozK2YXw2W7GGtdhcwDfB6BC7NJF6GnOcbzVfNXTfncS
@@ -23997,8 +24231,7 @@ gCpTjbR1wwZB0evUeJzBc1ot+ohgXinQ0jlGpIr3gP1gRqkL8+yJsK8IdSEWKTIF4zYIdXg3cFEFbM1s
 sYPmrZm6He+6gDg2+OOVFoBnUAkbNEXxeNoG5YJC+1JwTEukC01i9ryb40kXVUQ6eWaaLdkFj/u208/hlH3DI4Pqy86hG9h/
 nwQKtPpm67hZNXzcOXLWDe4jCQWMuCFc49I4bt95fr+mTGHyInZyDq977+NGoonvDef0duzIeCMn+sFvHJAI1IujgKbjfYn+
 LZRvH/9+X1FXqwIQdmahKDlYu1Ocsk5FHt2zgA0v7IG+VTo9fjtF2WcCdlioCO8KLb8bOvhh8dOWCnBmhicvHK1eKZhNqO+S
-sWYqWH70BmBceMd4Ku3chlZH+T2AxVc+95t2QaNBMVbNcKQbWwnZhnxYqf6Flc/Gfc768QwadXnRsKOw5QybQqJIekxAr80u
-PrtRgDnrrnhtGVjjlDzyAHYFgF3s06o6Bt6UZ9A4l92BrTm/3UfzBORl5SNE+8Pk37Mku1G3Aa+0dpRnT5xI734OPbLBsydx
+sWYqWH70BmBceMd4Ku3chlZH+T2AxVc+95t2QaNBMVbNcKQbWwnZhnxYqf6Flc/Gfc768QwadXnRsKOw5QybQqJIekxAr80uPrtRgDnrrnhtGVjjlDzyAHYFgF3s06o6Bt6UZ9A4l92BrTm/3UfzBORl5SNE+8Pk37Mku1G3Aa+0dpRnT5xI734OPbLBsydx
 uAzkte60oWcbJNjeqbVmSkLKRwj1lRDZebuAdoP6E8kzrcx1LmrncCaA7etWJyWBOq1W8S/y0kVvAojYm+vjhPjyyUJp9SyU
 3erzUFYVCxMcF8lSsSgLVictKwSr2IAzbR3OCHFwkKWKcgQfIc7v5wafvd7odaTT1pRBg9/UwWrYUEmxmgwyhpjDeGWA9GQI
 G18vWi14Qub1WT9CpN/0Wz+9avMAVc5z59kGZ0IairPsgheWB/NuiZJEqtzs87Avy905CG8cyNXiuhjflmW/mhvzeJLIaG7e
@@ -24997,8 +25230,7 @@ IczL/VmArOc1pOqp3mWVMEh9AzJWpZci+ipflylvwCRpHwWvlkJd3d9+Ui4M4HLdsMDxXSo5Y4ZNFowT
 nFG4H5AFEBPUoLAiLCUvc04sX54Q4Jszw/KRQgLRUSCmmiG6D2w4ODMgZJUm92CjkTSfqKQupmOyglx4YlRfdzq8q2z6JdVC
 S9KRPo+eLoKVYvMwahTVHHTnJE+/xpSaNxkHqBqkSfxdwn35ZMgIGD4/4kppriIHiVp7TiHriVdPQbK1WIUKA44t6raHGqox
 UaVluO8R7uV/4NqTSxx2wzYc39gIV0cnIm9F5YPuwLP0ACbcWT0Qjupio3ejp348y+TTgv3sCFf4cXAyLtbgW/PDSeVQWsfe
-ua425ep1jruEhO0yhsSyl1w1p/qX7VlRPX22yy3v1uvpjOqSzw7MDgMBxZfRnEkjWJ+82jTs7NXWHiWFzieFf0KdXW23F7yP
-nP1S5bpaZKo9ZL5kkQ3UlWl70HDZUC8DlE00o1YSTU0cBXBe5BQV0HG6vco9UfPLt5GLqETUdV0p93PXLFik+whOLy05eJCG
+ua425ep1jruEhO0yhsSyl1w1p/qX7VlRPX22yy3v1uvpjOqSzw7MDgMBxZfRnEkjWJ+82jTs7NXWHiWFzieFf0KdXW23F7yPnP1S5bpaZKo9ZL5kkQ3UlWl70HDZUC8DlE00o1YSTU0cBXBe5BQV0HG6vco9UfPLt5GLqETUdV0p93PXLFik+whOLy05eJCG
 V60PyrEzp+22RBby4N9It3+bjwz8Kb/xA+4tBb26ZZJrMslLCKqYFUK2hv+iNtSx3J4zr3YQyJyHnu1nvzmcD0T7splJSCYE
 oGOOPVqJwU4ZdVvQxvSkWHK9Deq2hwNWuYWuKeX6tTNwfN6+mT/x6QvyzUCyWiBK/MnwaOscSDxO7/lMq1R5j0hESOOKF5u2
 MeSvNLoFiZyQTi+0+dJduaKvFWTbnS47cyb1WKrTyqGzRPxxVhZm1O0VuwVrqPcyGP6lw4fdnBPL7+qjOt16dup46UPHBrZE
@@ -25997,8 +26229,7 @@ Yv/mxdFG+HQn9x+2PD5+ecm2wFgHqJLUCHmX5AGyihA3T1zXfCgxel1NYwfUf0TcfOgiIjk3r7AqF0G9
 gbPGmFARo+yCC0iXwOKgq7XEOhk4btgSr96OgLfFcZcuadKyV7Dkbq6H/ngZY7VaPLIrm7NKBB0XB2MP3mnid3dS2JW4hC9L
 9Q3pwK8SJ8oJHNCuEF/+o33Z7vf9oWWqlQ964KuwxCxFns15BoF10El00AcywOrObs7PLGp6WYHlmvxz+xq23PzlGFYLrKhH
 FY7NHNs5EvhzsBOcnpImTHEHdd4Mu10WSib4zDpaaRKEOSPQ840hj3dtP76RMX4voCoUKlbTJDXm5jQbB1ZVQV5shdTFm8sO
-ViU5Xg3GwH2ctEP3mXLMr435ZbuFRl2uDb2dKvQnHU8OriaeOWVcP4hufnQ95BPmAlQ3QbMy4Tn7rmxQIHw27mtY87LfHGd6
-SJCz2Dz4gDGIYxKd4ADBrtOwZOoIfWii3OooXCWHlshGFs6bfV3zCrY8ttluR7u7yAKXBFSJHI84jAazEG056lBJ8tOQGoTE
+ViU5Xg3GwH2ctEP3mXLMr435ZbuFRl2uDb2dKvQnHU8OriaeOWVcP4hufnQ95BPmAlQ3QbMy4Tn7rmxQIHw27mtY87LfHGd6SJCz2Dz4gDGIYxKd4ADBrtOwZOoIfWii3OooXCWHlshGFs6bfV3zCrY8ttluR7u7yAKXBFSJHI84jAazEG056lBJ8tOQGoTE
 Snb1gfRQ4hoAydobYW/u4ry9ij3KANaLzsF3825NYxPwYTK00exriXiqpwdku+DEHHAcdhEFVwZFSEB/XyHu/ur+7v720mLP
 EfZg4h0htItQazTWYW3dJeapUVqjp+qTREyOJ39oJnaNGKomZHp/3pjf3L+4e/3muBF6emN+e6NLu5ftONsxgEwy2RGI1zfH
 WVW0Ed7ZJn9kIIeGoJ/5+JyHnkhiVTBYCxAjScMrmHOviyKZkhKhFBS5CmloJT3N6Jl8S2g8SSnPuUiE40BrhEBS601YpVuN
@@ -26997,8 +27228,7 @@ giw97gVPqhzOYBZrVeZhJiiLGL9LrjIQPWQ3z43qtwmN3yboxtqUOEYCd+u9dMzagC8bGDFy4evWwKG1
 My1J7oENnFE4rfysZkz/5EDtp+i+6nPS+IEN28ksFfSXh55RNVoOePA5TxZPiiESD+YcbCOXylJ2NmVEILJ7dhDf1NZUgaiz
 xxLl2BSzXvGaiabmpEvjtTgJHNBwKFKqRcCz21aV2efs2f9J2aHr0fHBrk97bNu6RonYX0ENdHb0pkmo3uvOFtRuvZNLj9uJ
 I6wxequpOu9CK1KOOiO2X8ZVv9GdwXyx5UbNhrSvXYflG/aUoVhTza/BBUnEJwGhKFn45tloxkHjzwjsxev3b0kW11sgNYG4
-i1RfilRtFziDACXQSMUC4JYBtl1BOQUq24BlnsBAH8mXtEM9Jb4P690+lA+u9NI5+UqqucNIYWqvQypb9nhONq6U+Fq6k4Uj
-+MdX/hTumLIYUdNt/oz4Xr65KnErkzuK+RhyhiYhKEdldp83gZxL7mgkWvZiPNpoONqFbFFIuf6wljwhsLfv3rBo7yVzdK03
+i1RfilRtFziDACXQSMUC4JYBtl1BOQUq24BlnsBAH8mXtEM9Jb4P690+lA+u9NI5+UqqucNIYWqvQypb9nhONq6U+Fq6k4Uj+MdX/hTumLIYUdNt/oz4Xr65KnErkzuK+RhyhiYhKEdldp83gZxL7mgkWvZiPNpoONqFbFFIuf6wljwhsLfv3rBo7yVzdK03
 OLQUOlgoO/BEn9vK6K0DJyv0nqJQrSd5WKg1W1TzHfyvp/hnqMw8Y+EeJLmufVQ1EM2V425QpuhMWzNKez6wOjGvyYnJSf0I
 MD7fHBs0wIkBI3DyP6l8cz22p0aepHBjk9QKyA2Vs2gkvCIH9ZV9tEJDXdZ+XlNarlCrrMRBmpFlyJ+1X/0c2njz+jVnlE/5
 desrlTyNtORe6ZqF1/JX09WXzLGNucu1qoS1DEk3wk40oNH0zimTyBDPiOebqgOYbfOdrNDuNn7uYjx1UkNE5pCRosBXTmaS
@@ -27997,8 +28227,7 @@ VOBHZCNKxyZUQ8U+a9pnLrrXKURs903TsKZ95sTbEwdykuzZPKQiYYGE1Tt6xnTPmtQARAFJW95YQeJW
 7LTj5MYKG5KA9tMlypGAcgVqRJiiajviZIEKYxEJvfqNgmTpEXZlpK4LwrwU+6xpn7lI3heTJ6TotFCukEXGuEVKzXdLSGiF
 3gyklIMZadjbmDHxlQy7UtJdyXCgIwsVia5k2JWR9EqGQynprmTY05L4SoYdNQmZ01zJsKMh2ZUMuyrSXMmwqyGHKxl2Fdn0
 bTRZXsEdFYnOzO9oSOg4Z3Ejwp6SZDci7OhIt362pyDV+tkxGSmi63fFpAxp31GS9J6KXSUp76nYUXIvKq6UdqLpXbDKz9jy
-GPEOpGlWeiXJdC3rhpYtzTMmW5CrKx0/EdNJLmbziSJbpRh44/IIEaeV4YOUzM+6LXPOiEnrqKLTR9S0S3oHvMRd55D/oAaS
-K9LKuCQiul8noEz4tIWHWCqzuM1AQ1IJlpX1bXIFSQQET874NwjrRCkZbQ+gjNsbMSYp6I55L9w6oZIMhqKNkLlzel6ZsNKc
+GPEOpGlWeiXJdC3rhpYtzTMmW5CrKx0/EdNJLmbziSJbpRh44/IIEaeV4YOUzM+6LXPOiEnrqKLTR9S0S3oHvMRd55D/oAaSK9LKuCQiul8noEz4tIWHWCqzuM1AQ1IJlpX1bXIFSQQET874NwjrRCkZbQ+gjNsbMSYp6I55L9w6oZIMhqKNkLlzel6ZsNKc
 g5xcdGj/u7QKjLM6l9ZqRTZS4sw8uCrp1ehSJ5mHdRoOOi4pu9C3KWgTPS11yFnP6n9ETpikLUfi2KqS0O+a2hTUpIewjlKn
 LPhBQsUcK+dMSp6mGaaohW5o9e+uE9GmKektfdjJNapOWu9bNcmboEhliUISNFGSUu77cjTk3TECO3xNQprygQfHOQT2hBCK
 Mu7dJNlSeEBZDhoSZUB4SI3NSU2y+PwH9OSlJkmUw4+1JFh6e0BQGxRlVFmp0nv0S++X74eMZLS0TEc3g26Hc0NsNDlhgsec
@@ -28997,8 +29226,7 @@ wDbI7z5QJI7vPlAEBWEyyHulis047lXkHyIeoGoTB4QTZoTUNBZBrHQSJIbqgLFYxCqEqzbTxLBVmyWM
 DpbKsVI4GOrDVCjzxIUtoedp6IFYAzl6kiVUKaHSVEtGQ2F4mFDLnElqiRs4R58mhs3RlzD+MuXDt0WuKlzj+6vFg8XT14oH
 g6lPxTJTX9iSeqaMHok2kK9zmtEsVbYehUJTE4aGSUlCzmIesjiC8/VpYth8fQnjSyWU3bf4jH21gLA4+2oBYbD2qWDmSgxb
 Ys9V0kPxBnJ3nfIsVIpprYIsCLlMREAyGhFJKQng3tWaQQybuy9hfCmFmqt8j20cZqVwsDj7SuFg8PWpUOaJC1tCz9PQA7GG
-cfSAqiTJImokV4wEcarDiGtKCOMBFUkG5ugziCFz9EWMh+fyh+SBcy7XT7BIqoGfYBHUislA15AtNiNZQ51/mJiAqlBEEiYM
-NYEOFI9ZFIVpFnNCGWdG0QSuCk0Tw1aFljC+3goE14jROsFgqSKrBIOhSkwFMkdW2BJ5jnoehjOQi8skSiQLTJhKqngSkiyg
+cfSAqiTJImokV4wEcarDiGtKCOMBFUkG5ugziCFz9EWMh+fyh+SBcy7XT7BIqoGfYBHUislA15AtNiNZQ51/mJiAqlBEEiYMNYEOFI9ZFIVpFnNCGWdG0QSuCk0Tw1aFljC+3goE14jROsFgqSKrBIOhSkwFMkdW2BJ5jnoehjOQi8skSiQLTJhKqngSkiyg
 xKQs4hmVHLAvMU0Mm4svYXwpg2rfvHT1PpdoXtNdKRosPr5ONBiMfCqSWcrClsyzBPQ4pGG8PKSpFKniSiSpyJKMcZIlmggT
 cZ6IEO4d3BnEkHn5IsbDM/q4dl1YLyAkjr5eQAhMfTKYuRLDlthzlfRQvIHcPZChyWSUJCTlSRALGsuMBAkNbF1KDNzqyxnE
 sLn7EsaXUtAVxzWJu0osWDx9jVgw2PlUHDM0hS2JZ0jnUShD+bdhKSFcpSQkXMcxy3iS0jAyKo5EkAD69yQxdP69gPEXFWx5
@@ -29997,8 +30225,7 @@ gyEovBdqtnpogz/bsKfk59kNokrUMpUWW21W6ailrEL7tLyn0FQ0224wAAa2G0wR/+vT6tPh5eW4/Arv
 oJtpsndoQz9Zr2fEZ9oH/PIWRefmqtLWVOW9omUjk1k6XZTmu3ZlAAxtH5ghXhe8lNfLMm3nQ73AOP+RDCh+fyQDgst7/B90
 B21IP6gIOiqPj5O1KotgYl3+LlozjURuJbZsvdGM1xIOgIH5eIr43duzH3/jc/1MFe4rPT81I4jPf2pGAN938z3QTTRJPFDB
 Z4/CtJ9ElUNTiqIzqon1mTlWVVOkkG35fb7zPANgaPvJDPHbd3zl+DkdXuG2jp3ioOwSO8VB2BB6UcbKhTbQYx16Imoeo1Nx
-PkUthVn+Kj7G9S7hyoX1scAxM14/MwAGZvQp4rfvD/9AkfgDCUC8/UACAFV36e+2Bm0475YDG5THwVk0WXQyTiXtpPJCk/Sy
-puRTXegbm4MHwMAcPEX8bcGfPwBEwFvxQey7FR9AvV3022VBG8jbnQCmZDKudKW2sBBJLb2OusSoq6MUrEuF8XPKATA0484Q
+PkUthVn+Kj7G9S7hyoX1scAxM14/MwAGZvQp4rfvD/9AkfgDCUC8/UACAFV36e+2Bm0475YDG5THwVk0WXQyTiXtpPJCk/SypuRTXegbm4MHwMAcPEX8bcGfPwBEwFvxQey7FR9AvV3022VBG8jbnQCmZDKudKW2sBBJLb2OusSoq6MUrEuF8XPKATA0484Q
 v33780KYF6rsFwjFyrsFQvB0L8xoxdAGe7RJT8XNY/cSgjItU3MqtNwaOeN0WGAN6SCZnqUwCAZm9ynidQHU4x0fTADi7wcS
 AAi7S3+3NWjDebcc2KA8Dq7BV6FcLsInH0xoMpZihfSWlNCO7/tBA2BgDp4ifvvNMNhbx+6YCMTROyYCcHY3zXDL0IZ7uEzP
 Bc7j+Faljq4FYXLUMlhffU4qR0cti6b57hA7AAbm+Cnid9cKgWj9sRAgJn8sBIC8uwE+qg/aoH7UEnjW/76Vf00tKWoLa4ra
@@ -30997,8 +31224,7 @@ AJi6yoAcRH4CTKA0JQvUD1NVJpBDSsDspK4zoKdU5QTkmKZqgJzTFAeQc+oaAHrMBtHT6hV9cky9cE+N
 wQN6lHrtnBzTLZHTkyTpW3M6SxX5ETk1BXFGTktiPLtmQEIhjAVWlQ0oAJa2D9BDyxYtoHnp9J3NAEZo8wrJOeTxeoWJHjAm
 x3NgRqdicZudfREP1Ul2eA0NF/DO6TusKa2zThtJ32e3KEi37eM4e+6IDuSdQGMaMhFry67CT9Zza1N2HV5DVYLiRO743wr6
 YJu+DuKbIvqouguCYG1PA+F2OxQICqht6uHIHVRpUv+7V613mrlHR85CuKcti9E3DYqIdZrKGHtq86CQ5vofVhF++Ob1y5iI
-jEIDd08OSWE403tIxkLJNOGWkMpCW8cqIvSHTOTQ7e1DOprLTpg12ML3S4kX0beZCKfRmkYAq2cBobTK0GGIzoBuszlkTsD5
-D4oRhQ+VlyqXkczvlWFwf0OyOlWTUJO7NGNxx0Niig16Gn1MjZVxaaQzIrdhv9w0NOl4bfmUHI4opKHZ+yA81u5QxJTM3zF1
+jEIDd08OSWE403tIxkLJNOGWkMpCW8cqIvSHTOTQ7e1DOprLTpg12ML3S4kX0beZCKfRmkYAq2cBobTK0GGIzoBuszlkTsD5D4oRhQ+VlyqXkczvlWFwf0OyOlWTUJO7NGNxx0Niig16Gn1MjZVxaaQzIrdhv9w0NOl4bfmUHI4opKHZ+yA81u5QxJTM3zF1
 cz+pVvnSTlNdqh+iVN7LdDryuhfG2b+27wWoYuujgNDOFQGZW48DhO47FiS68h8AIOaapJbWTKQhpGa+DGB1f4h0dD3oBBzb
 oBqrHvmEhJqiMGqZvkofP6XvM6wrE2sJvejkiboepFgbuYgWoYYPebrtEX3du+LpTgevBCkjjGgEr5dnBODadCIE1WQNAaxw
 EzTU+DXACZi7AyWMSysHWrAnhY/K8H2+lPwyuHL5A0KYEvoDSpyZQAcJFQXTUJEJF6+ilQ/nc5HJSWjiSzceqAnH5iBPfR8V
@@ -31814,6 +32040,8 @@ else
     fi
 fi
 status CHECK 'The script does not reconstruct sessions across changing source IPs/countries/user-agents or determine whether sessions remained valid after password/MFA changes; perform that correlation in Gateway/AAA telemetry or SIEM.'
+subsection 'Authentication behavior analytics coverage' 'DEYDA-0084'
+status CHECK 'This version does not yet correlate failed logins by account/source over time or prove a successful login followed failures. Use Gateway/AAA/Console/SIEM events for password-spray, single-account brute-force, slow-sleeper, and post-failure-success analysis; absence of local matches is not a clean result.'
 
 printf '\n--- Current network-connection snapshot ---\n'
 if command -v sockstat >/dev/null 2>&1; then
@@ -31968,6 +32196,49 @@ fi
 
 # Export fixed group IDs; individual messages remain evidence within each group.
 # IDs are literal arguments at section/subsection callsites: preserve them on edits.
+record_group_elapsed
+printf '\n===== Laufzeit je Prüfgruppe =====\n'
+if [ -r "$TIMING_FILE" ]; then
+    while IFS='|' read -r _group_name _group_seconds; do
+        [ -n "$_group_name" ] || continue
+        printf '%-72s %s\n' "$_group_name" "$(format_duration "$_group_seconds")"
+    done < "$TIMING_FILE"
+    rm -f "$TIMING_FILE"
+fi
+
+# Evidence strength and next steps are reported separately from ACTION/CHECK.
+_GUIDANCE_FILE="$OUT.guidance.$$"
+awk '
+function evidence(m) {
+    m=tolower(m)
+    if(m~/coverage|could not|unavailable|incomplete|truncat|missing|unknown/) return "Coverage limitation; this cannot rule out activity outside scanned scope."
+    if(m~/shell|command|execution|download|trigger text/) return "Execution telemetry/command indicator; validate the exact record and context."
+    if(m~/hash|checksum|baseline|integrity|artifact/) return "File/configuration comparison; confirm build, scope, and trusted reference."
+    if(m~/cve|firmware|fixed-build|build |upgrade|vulnerab/) return "Build/applicability evidence; not proof of prior exploitation."
+    if(m~/indicator|payload|host|client ip|request|match|attempt/) return "Indicator/correlation lead; not proof of execution or attribution."
+    if(m~/config|policy|binding|account|enabled|disabled/) return "Configuration evidence; verify saved versus live state."
+    return "Assessment statement; verify object and evidence source."
+}
+function nextstep(m) {
+    m=tolower(m)
+    if(m~/coverage|could not|unavailable|incomplete|truncat|missing|unknown/) return "Extend time/source scope (remote syslog/SIEM), resolve the gap, then rerun."
+    if(m~/shell|command|execution|download|trigger text/) return "Preserve snapshot, support bundle, cores, and remote logs; correlate timestamps/source IPs."
+    if(m~/hash|checksum|baseline|integrity|artifact/) return "Verify build/edition and trusted same-build reference; preserve mismatches."
+    if(m~/cve|firmware|fixed-build|build |upgrade|vulnerab/) return "Verify live build/edition, install applicable fix, then review vulnerable-period access/artifacts."
+    if(m~/indicator|payload|host|client ip|request|match|attempt/) return "Correlate authentication, HTTP, shell-audit, and firewall/SIEM events; preserve evidence."
+    if(m~/config|policy|binding|account|enabled|disabled/) return "Compare saved/running config and validate the object/binding against approved state."
+    return "Validate live state and trusted evidence; document the result and preserve relevant artifacts."
+}
+{
+    print
+    if($0~/^\[(ACTION|CHECK)\] /) {
+        m=$0; sub(/^\[[A-Z]+\] /,"",m)
+        printf "  [Beweiskraft] %s\n",evidence(m)
+        printf "  [Nächster Schritt] %s\n",nextstep(m)
+    }
+}' "$OUT" > "$_GUIDANCE_FILE" && cat "$_GUIDANCE_FILE" > "$OUT"
+rm -f "$_GUIDANCE_FILE"
+
 if command -v perl >/dev/null 2>&1; then
     perl - "$OUT" "$OUT.json" "$SCRIPT_VERSION" "$CURRENT_INPUT" "$HOST" <<'DEYDA_JSON_PERL'
 use strict;use warnings;use JSON::PP;use Digest::SHA qw(sha256_hex);
@@ -31997,8 +32268,7 @@ while(my $line=<$fh>) {
 
     if ($line =~ /(?:Log coverage:|Symlink coverage:|File metadata coverage:|Approved file baseline:|UNKNOWN: running configuration|UNKNOWN: configuration tokenization|coverage.file-baseline scan exceeded|Variable Python-cache baseline differences:)/) {
         chomp(my $cl=$line);$cl =~ s/^\s+|\s+$//g;
-        push @{$data->{coverage}},$cl unless grep {$_ eq $cl} @{$data->{coverage}};
-    }
+        push @{$data->{coverage}},$cl unless grep {$_ eq $cl} @{$data->{coverage}};    }
     if ($line =~ /^===== (.*?) =====/) {$section=$1;$subsection='';$id='';}
     if ($line =~ /^--- (.*?) ---/) {$subsection=$1;$id='';}
     if ($line =~ /^Check-ID: (DEYDA-\d{4})\s*$/) {
@@ -32014,6 +32284,58 @@ while(my $line=<$fh>) {
 }
 close $fh;
 $data->{checks}=[map {$groups{$_}} sort keys %groups];
+$data->{cve_aliases}={
+    'CVE-2026-111343'=>'CVE-2026-111333',
+    'CVE-2026-111344'=>'CVE-2026-111334',
+    'CVE-2026-111345'=>'CVE-2026-111335',
+    'CVE-2026-111346'=>'CVE-2026-111336',
+    'CVE-2026-111347'=>'CVE-2026-111337',
+    'CVE-2026-111348'=>'CVE-2026-111338',
+    'CVE-2026-111349'=>'CVE-2026-111339'
+};
+my %assessment;
+my $fw=$groups{'DEYDA-0080'};
+$assessment{firmware_compliance}={
+    status=>$fw ? $fw->{status} : 'UNKNOWN',
+    check_id=>'DEYDA-0080',
+    scope=>'Current Citrix CVE remediation floors from CTX697305 and CTX697390 only; historical indicators, configuration exposure, support lifecycle and newest-release status are separate.'
+};
+my $cfg=$groups{'DEYDA-0081'};
+$assessment{security_configuration}={
+    status=>$cfg ? $cfg->{status} : 'UNKNOWN',
+    check_id=>'DEYDA-0081',
+    scope=>'Configuration preconditions and management exposure require running-state and ACL validation; unavailable evidence is not OK.'
+};
+my @history=grep {
+    ($_->{section}//'') =~ /^(3\. Host integrity and persistence|4\. Web configuration and served-file integrity|5\. Log coverage and event correlation)$/
+} values %groups;
+my $hist_status='UNKNOWN';
+if (@history) {
+    $hist_status='OK';
+    for my $g(@history) {
+        $hist_status=$g->{status} if ($rank{$g->{status}//'NOT_ASSESSED'}//0) > ($rank{$hist_status}//0);
+    }
+}
+$assessment{historical_compromise_indicators}={
+    status=>$hist_status,
+    scope=>'Aggregate of host-integrity, web-file and retained-log checks. This is indicator triage, not proof of compromise or proof of cleanliness.'
+};
+$assessment{operating_condition}={
+    status=>'CHECK',
+    check_id=>'DEYDA-0002',
+    scope=>'Platform, uptime, time and NTP context are reported; this script does not comprehensively health-check all services, HA state, resources or remote dependencies.'
+};
+$data->{assessments}=\%assessment;
+{
+    open my $rf,'>>',$report or exit 1;
+    print $rf "\n===== Four independent assessment results =====\n";
+    for my $key(qw(firmware_compliance security_configuration historical_compromise_indicators operating_condition)) {
+        my $a=$assessment{$key};
+        my $label=$key;$label=~s/_/ /g;
+        print $rf "[$a->{status}] $label: $a->{scope}\n";
+    }
+    print $rf "[INFO] Historical operator hash/build baselines are IOC context only and are not current security minimums.\n";
+}
 my $comparison={status=>'NOT_REQUESTED'};
 if (my $previous=$ENV{DEYDA_PREVIOUS_REPORT_JSON}) {
     my $prior;
