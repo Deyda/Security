@@ -18,7 +18,7 @@
 #
 # Deyda Consulting | NetScaler ADC Defensive Triage
 # Script:  deyda-netscaler-ioc-check.sh
-# Version: 9.99
+# Version: 10.01
 #
 # GEIGER detection enhancements are integrated into the read-only checks below.
 # Optional campaign start override: GEIGER_CAMPAIGN_START=YYYY-MM-DD.
@@ -45,6 +45,11 @@
 # its -WR activation/callhome traces, scoped helper-hash references, web-served
 # archive magic bytes, and cron commands that may erase evidence. No payload
 # content is executed; hashes from independent analysis are not Citrix checksums.
+# v10.01: move the four independent assessment results to the report front page
+# and format each result as a short status line followed by its scope.
+# v10.00: promote operator-confirmed clean 14.1-73.66 file hashes; stop comparing
+# the variable /flash/boot/loader hash while continuing to record its observed value.
+# Add the clean same-build nsginstaller64.deb reference.
 # v9.99: add user-supplied 14.1-73.66 FLASHHILL reference; fix missing separators.
 # v9.98: add clean 13.1-64.43 FLASHHILL baseline comparison.
 # v9.97: fix missing newline in recent web-file change grouping.
@@ -211,7 +216,7 @@
 PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin
 export PATH
 umask 077
-SCRIPT_VERSION='9.99'
+SCRIPT_VERSION='10.01'
 php_build_status() {
     v=$1
     p=$(printf '%s\n' "$v" | sed -nE 's/.*(14[.]1|13[.]1)-([0-9]+)[.]([0-9]+).*/\1 \2 \3/p' | head -1)
@@ -3592,6 +3597,13 @@ if [ -f "$CUSTOMSNMPD_FILE" ]; then
                 status CHECK '/var/python/bin/customsnmpd differs from the operator-supplied trusted same-build SHA-256 reference. Preserve it and verify the baseline source and approved changes.'
                 printf 'Trusted reference: %s\n' "$DEYDA_CUSTOMSNMPD_REFERENCE_SHA256"
             fi
+        elif [ "${CURRENT_INPUT-}" = '14.1-73.66' ] && ! printf '%s' "${CURRENT_INPUT-}" | grep -Eiq 'FIPS|NDcPP'; then
+            if [ "$CUSTOMSNMPD_HASH" = '1dd0887ff21b18b0eb78a336e76d4dc3bb6f4fc645e9d864414a2958cb1637fe' ]; then
+                status OK '/var/python/bin/customsnmpd matches the operator-confirmed clean standard 14.1-73.66 appliance reference. Single-appliance local reference, not a Citrix-published checksum.'
+            else
+                status CHECK '/var/python/bin/customsnmpd differs from the operator-confirmed clean standard 14.1-73.66 appliance reference. Preserve it and validate platform, edition, and approved changes.'
+                printf 'Clean same-build reference: %s\n' '1dd0887ff21b18b0eb78a336e76d4dc3bb6f4fc645e9d864414a2958cb1637fe'
+            fi
         elif { reference_hash_build_supported; } && [ "$CUSTOMSNMPD_HASH" = '1dd0887ff21b18b0eb78a336e76d4dc3bb6f4fc645e9d864414a2958cb1637fe' ]; then
             status OK "/var/python/bin/customsnmpd matches the internal clean-appliance $(reference_hash_build) SHA-256 reference; this is not a Citrix-published checksum."
         elif { reference_hash_build_supported; }; then
@@ -3689,8 +3701,10 @@ if [ "$RUNNING_ON_ADC" = YES ]; then
         status OK 'No listed FLASHHILL/WINDHILL header, policy-name, or module-name markers found in readable config files. This is not a clean-integrity conclusion.'
     fi
 
-    # Build-specific references. 13.1-64.43 was confirmed by the operator as clean.
-    # 14.1-73.66 is operator-supplied but not yet confirmed as a clean reference.
+    # Build-specific references. 13.1-64.43 and standard 14.1-73.66 were
+    # confirmed by the operator from clean appliances. The 14.1-73.66
+    # /flash/boot/loader hash varies across observed appliances and is recorded
+    # for evidence only; it is deliberately not compared to a single hash.
     FLASHHILL_PATHS='/flash/boot/loader /usr/bin/tar /flash/nsconfig/.sigchk.disabled /netscaler/nsstart.sh /netscaler/nsstartpe.sh /etc/httpd.conf /var/python/bin/sh /var/python/bin/pyrs /var/netscaler/logon/LogonPoint/Logon.htm /var/netscaler/gui/vpn/mtmedia.html'
     flashhill_expected_hash() {
         case "$FLASHHILL_BASELINE_BUILD:$1" in
@@ -3699,7 +3713,6 @@ if [ "$RUNNING_ON_ADC" = YES ]; then
             13.1-64.43:/netscaler/nsstart.sh) printf '%s' 'eca3caf21e87b0e28ce2046a1168b2cb8e2c9de32c8fb3327a982454a56a77a8' ;;
             13.1-64.43:/netscaler/nsstartpe.sh) printf '%s' '005c0d983192ed18947bf714304b65092ab87375c5fb21d75f9c79e83f519e51' ;;
             13.1-64.43:/etc/httpd.conf) printf '%s' '284d5fb397e362781ad0a23d432521c873aeda2dabf9b98a72e3f1e45d5edd1a' ;;
-            14.1-73.66:/flash/boot/loader) printf '%s' 'e240ff43c6ade62ecea956afb63c7c1e123699cb8d7edb2fe60d15befef65426' ;;
             14.1-73.66:/usr/bin/tar) printf '%s' 'e4fe4f9e5c617f7cc06a5c05906996b3c86bb1ea9d0b9f80e38c65b3399a8d88' ;;
             14.1-73.66:/netscaler/nsstart.sh) printf '%s' '7ec26cfea8742fd0440eb0f8d5cf3b876ca753c31e91f337efea9153a2a054bc' ;;
             14.1-73.66:/netscaler/nsstartpe.sh) printf '%s' '9f955bb6da2a6b2a17c490b4363db903fb0b797e716e9d506d783e792a6b0462' ;;
@@ -3735,8 +3748,8 @@ if [ "$RUNNING_ON_ADC" = YES ]; then
                 _expected_hash=$(flashhill_expected_hash "$_f" 2>/dev/null)
                 if [ -n "$_expected_hash" ]; then
                     if [ -n "$_hash" ] && [ "$_hash" = "$_expected_hash" ]; then
-                        if [ "$FLASHHILL_BASELINE_BUILD" = '13.1-64.43' ]; then
-                            status OK "SHA-256 matches the operator-confirmed clean $FLASHHILL_BASELINE_BUILD reference: $_f."
+                        if [ "$FLASHHILL_BASELINE_BUILD" = '13.1-64.43' ] || [ "$FLASHHILL_BASELINE_BUILD" = '14.1-73.66' ]; then
+                            status OK "SHA-256 matches the operator-confirmed clean $FLASHHILL_BASELINE_BUILD reference appliance: $_f. This is a local reference, not a Citrix-published checksum."
                         else
                             status CHECK "SHA-256 matches the user-supplied $FLASHHILL_BASELINE_BUILD candidate: $_f. Reference cleanliness is not confirmed."
                         fi
@@ -3744,7 +3757,7 @@ if [ "$RUNNING_ON_ADC" = YES ]; then
                         status CHECK "SHA-256 mismatch/unavailable against the $FLASHHILL_BASELINE_BUILD reference: $_f; preserve and compare from trusted media. A mismatch is not proof of compromise."
                     fi
                 elif flashhill_expected_absent "$_f"; then
-                    if [ "$FLASHHILL_BASELINE_BUILD" = '13.1-64.43' ]; then
+                    if [ "$FLASHHILL_BASELINE_BUILD" = '13.1-64.43' ] || [ "$FLASHHILL_BASELINE_BUILD" = '14.1-73.66' ]; then
                         status ACTION "FLASHHILL-associated path exists but was absent from the operator-confirmed clean $FLASHHILL_BASELINE_BUILD reference: $_f. Preserve and investigate; this is not proof by itself."
                     else
                         status CHECK "FLASHHILL-associated path exists but was absent from the unverified $FLASHHILL_BASELINE_BUILD candidate: $_f. Validate against a trusted peer."
@@ -3761,7 +3774,7 @@ if [ "$RUNNING_ON_ADC" = YES ]; then
                 if [ -n "$_expected_hash" ]; then
                     status CHECK "Path is absent but present in the $FLASHHILL_BASELINE_BUILD reference: $_f. Validate filesystem visibility and platform differences."
                 elif flashhill_expected_absent "$_f"; then
-                    if [ "$FLASHHILL_BASELINE_BUILD" = '13.1-64.43' ]; then
+                    if [ "$FLASHHILL_BASELINE_BUILD" = '13.1-64.43' ] || [ "$FLASHHILL_BASELINE_BUILD" = '14.1-73.66' ]; then
                         status OK "Path remains absent as in the operator-confirmed clean $FLASHHILL_BASELINE_BUILD reference: $_f."
                     else
                         status CHECK "Path remains absent as in the unverified $FLASHHILL_BASELINE_BUILD candidate: $_f; reference cleanliness is not confirmed."
@@ -3774,7 +3787,7 @@ if [ "$RUNNING_ON_ADC" = YES ]; then
     if [ "$FLASHHILL_BASELINE_BUILD" = '13.1-64.43' ]; then
         status OK 'Operator-confirmed clean FLASHHILL reference applied for exact standard build 13.1-64.43 only; customizable files still require approved-change review.'
     elif [ "$FLASHHILL_BASELINE_BUILD" = '14.1-73.66' ]; then
-        status CHECK 'User-supplied FLASHHILL hash candidate applied for exact build 14.1-73.66; reference cleanliness is not confirmed, so matching hashes are not a clean-integrity verdict.'
+        status OK 'Operator-confirmed clean same-build FLASHHILL file reference applied for standard 14.1-73.66 from one appliance. /flash/boot/loader is recorded but not hash-compared because its value differs across observed appliances. This is not a vendor-published baseline; validate platform/edition and approved changes.'
     elif [ -n "${DEYDA_FLASHHILL_BASELINE-}" ] && [ -r "$DEYDA_FLASHHILL_BASELINE" ]; then
         status CHECK 'An external FLASHHILL baseline file is readable, but its format is not interpreted by this script; no automatic comparison was made for this build.'
     else
@@ -3943,7 +3956,11 @@ if [ -n "$STAGING_FILES" ]; then
             /var/netscaler/gui/vpn/scripts/linux/nsgclient18_64.deb|/netscaler/ns_gui/vpn/scripts/linux/nsgclient18_64.deb)
                 EXPECTED_HASH='c802dc70e762245150a2741816a4b9b299fb8762ace8f56868ba2f66ae2b1b10' ;;
             /var/netscaler/gui/vpn/scripts/linux/nsginstaller64.deb|/netscaler/ns_gui/vpn/scripts/linux/nsginstaller64.deb)
-                EXPECTED_HASH='56d3095495c6847738404a6f076e43484887675be4776ea73aa6ad11472c09b3' ;;
+                if [ "${CURRENT_INPUT-}" = '14.1-73.66' ] && ! printf '%s' "${CURRENT_INPUT-}" | grep -Eiq 'FIPS|NDcPP'; then
+                    EXPECTED_HASH='3d1889c419912d5aac9a76826b7a5e8cd52ae008a803e218e7531a745cfec8e2'
+                else
+                    EXPECTED_HASH='56d3095495c6847738404a6f076e43484887675be4776ea73aa6ad11472c09b3'
+                fi ;;
             *) STAGING_REVIEW_UNKNOWN=1 ;;
         esac
         if [ -n "$EXPECTED_HASH" ]; then
@@ -3952,7 +3969,11 @@ if [ -n "$STAGING_FILES" ]; then
                 printf 'SHA-256 observed:  %s\n' "$ACTUAL_HASH"
                 printf 'SHA-256 reference: %s\n' "$EXPECTED_HASH"
                 if [ "$ACTUAL_HASH" = "$EXPECTED_HASH" ]; then
-                    status OK "$f SHA-256 exactly matches the internal reference captured on clean 14.1-73.37, 14.1-73.41, and 13.1-64.24 reference appliances. Identical bytes are confirmed; the reference is not Citrix-published and does not establish provenance for this appliance."
+                    if [ "${CURRENT_INPUT-}" = '14.1-73.66' ] && [ "$EXPECTED_HASH" = '3d1889c419912d5aac9a76826b7a5e8cd52ae008a803e218e7531a745cfec8e2' ]; then
+                        status OK "$f SHA-256 matches the operator-confirmed clean standard 14.1-73.66 reference appliance. Single-appliance local reference, not a Citrix-published checksum."
+                    else
+                        status OK "$f SHA-256 exactly matches the internal reference captured on clean 14.1-73.37, 14.1-73.41, and 13.1-64.24 reference appliances. Identical bytes are confirmed; the reference is not Citrix-published and does not establish provenance for this appliance."
+                    fi
                     STAGING_REFERENCE_MATCHES=$((STAGING_REFERENCE_MATCHES + 1))
                 else
             status CHECK "$f SHA-256 differs from the internal reference; inspect before disposition."
@@ -32327,14 +32348,24 @@ $assessment{operating_condition}={
 };
 $data->{assessments}=\%assessment;
 {
-    open my $rf,'>>',$report or exit 1;
-    print $rf "\n===== Four independent assessment results =====\n";
+    my %label=(
+        firmware_compliance=>'Firmware-Compliance',
+        security_configuration=>'Security-Konfiguration',
+        historical_compromise_indicators=>'Historische Kompromittierungsindikatoren',
+        operating_condition=>'Betriebszustand'
+    );
+    my $dashboard="===== Vier unabhängige Prüfergebnisse =====\n";
     for my $key(qw(firmware_compliance security_configuration historical_compromise_indicators operating_condition)) {
         my $a=$assessment{$key};
-        my $label=$key;$label=~s/_/ /g;
-        print $rf "[$a->{status}] $label: $a->{scope}\n";
+        $dashboard .= "[$a->{status}] $label{$key}\n  Umfang: $a->{scope}\n";
     }
-    print $rf "[INFO] Historical operator hash/build baselines are IOC context only and are not current security minimums.\n";
+    $dashboard .= "[INFO] Historische Hash-/Build-Baselines sind IOC-Kontext, keine aktuellen Security-Mindeststände.\n";
+    open my $rf,'<',$report or exit 1;
+    local $/; my $report_text=<$rf>; close $rf;
+    $report_text =~ s/^(===== How to read this report =====)/$dashboard\n$1/m or exit 1;
+    open $rf,'>',$report or exit 1;
+    print {$rf} $report_text or exit 1;
+    close $rf or exit 1;
 }
 my $comparison={status=>'NOT_REQUESTED'};
 if (my $previous=$ENV{DEYDA_PREVIOUS_REPORT_JSON}) {
